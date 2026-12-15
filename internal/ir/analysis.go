@@ -44,6 +44,7 @@ func DefUse(i Instr) (use, def []*Reg) {
 	case *LoadDyn:
 		use = append(ValueRegs(v.DevPtr), ValueRegs(v.DevID)...)
 		use = append(use, ValueRegs(v.Logic)...)
+		use = append(use, ValueRegs(v.Reagent)...)
 		def = []*Reg{v.Dst}
 	case *StoreDyn:
 		use = append(ValueRegs(v.DevPtr), ValueRegs(v.DevID)...)

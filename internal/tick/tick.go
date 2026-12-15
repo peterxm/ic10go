@@ -276,14 +276,24 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 		return t, true
 	}
 
-	resolveTarget := func(cur int, s string) (int, bool) {
+	// resolveTargetInfo reports (target, resolved, literal). A literal target
+	// outside the instruction list is a deliberate halt (codegen uses
+	// len(lines)+1 / jump(9999) as halt markers), not an unresolved indirect
+	// jump. Labels are always resolved via norm.
+	resolveTargetInfo := func(cur int, s string) (int, bool, bool) {
 		if l, ok := prog.Labels[s]; ok {
-			return norm(l)
+			t, rok := norm(l)
+			return t, rok, false
 		}
 		if v, err := strconv.Atoi(s); err == nil {
-			return norm(v)
+			t, rok := norm(v)
+			return t, rok, true
 		}
-		return 0, false
+		return 0, false, false
+	}
+	resolveTarget := func(cur int, s string) (int, bool) {
+		t, ok, _ := resolveTargetInfo(cur, s)
+		return t, ok
 	}
 
 	// Return sites of call-like jumps (jal / -al) and hand-rolled / tail calls
@@ -372,30 +382,56 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 			return nil, false
 		}
 		flag := b.Args[0]
-		// or flag ltreg flag | or flag flag ltreg
+		// The final `or` combines the bounds check (and optionally a
+		// non-integer/NaN guard) into flag.
 		o, ok := one(i-3, "or", 3)
-		if !ok || o.Args[0] != flag ||
-			!(o.Args[1] != o.Args[2] && (o.Args[1] == flag || o.Args[2] == flag)) {
+		if !ok || o.Args[0] != flag {
 			return nil, false
 		}
-		lt := o.Args[1]
-		if lt == flag {
-			lt = o.Args[2]
+		// Optional guard: trunc tr tag; sne ni tag tr.
+		bp := i - 3
+		if sn, ok := one(i-4, "sne", 3); ok {
+			if tr, ok := one(i-5, "trunc", 2); ok && sn.Args[1] == tr.Args[1] && sn.Args[2] == tr.Args[0] {
+				bp = i - 6
+			}
 		}
-		// sgt flag idx K
-		g, ok := one(i-4, "sgt", 3)
-		if !ok || g.Args[0] != flag || g.Args[1] != idx {
+		bo, ok := one(bp, "or", 3)
+		if !ok {
+			return nil, false
+		}
+		g, ok := one(bp-1, "sgt", 3)
+		if !ok {
 			return nil, false
 		}
 		K, err := strconv.Atoi(g.Args[2])
 		if err != nil || K < 0 {
 			return nil, false
 		}
-		// sltz lt idx
-		l, ok := one(i-5, "sltz", 2)
-		if !ok || l.Args[0] != lt || l.Args[1] != idx {
+		l, ok := one(bp-2, "sltz", 2)
+		if !ok {
 			return nil, false
 		}
+		tag := g.Args[1]
+		if l.Args[1] != tag {
+			return nil, false
+		}
+		// idx is either the same register as the checked tag, or a copy made by
+		// a preceding `move idx tag` (register coalescing can leave the copy).
+		if idx != tag {
+			found := false
+			for j := bp - 3; j >= 0 && j >= bp-12; j-- {
+				ins, ok := arg(j)
+				if ok && ins.Op == "move" && len(ins.Args) == 2 && ins.Args[0] == idx && ins.Args[1] == tag {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, false
+			}
+		}
+		_ = o
+		_ = bo
 		// K+1 consecutive `j` entry lines right after the jr, all resolvable.
 		if i+K+1 >= len(instrs) {
 			return nil, false
@@ -424,7 +460,7 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 		case ins.Op == "hcf":
 			n.halt = true
 		case ins.Op == "j":
-			if t, ok := resolveTarget(i, ins.Args[0]); ok {
+			if t, ok, literal := resolveTargetInfo(i, ins.Args[0]); ok {
 				n.succ = []int{t}
 			} else if ins.Args[0] == "ra" {
 				// `j ra` is an outlined-function return: connect to the call
@@ -432,12 +468,16 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 				n.raReturn = true
 				n.succ = append([]int(nil), calls...)
 				n.indirect = true
+			} else if literal {
+				n.halt = true
 			} else {
 				n.indirect = true
 			}
 		case ins.Op == "jal":
-			if t, ok := resolveTarget(i, ins.Args[0]); ok {
+			if t, ok, literal := resolveTargetInfo(i, ins.Args[0]); ok {
 				n.succ = []int{t}
+			} else if literal {
+				n.halt = true
 			} else {
 				n.indirect = true
 			}
@@ -446,7 +486,7 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 				if t, ok := norm(i + v); ok {
 					n.succ = []int{t}
 				} else {
-					n.indirect = true
+					n.halt = true
 				}
 			} else if ins.Args[0] == "ra" {
 				n.raReturn = true
@@ -468,16 +508,27 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 				ti := ic10asm.TargetIndex(cond)
 				var target int
 				var tok bool
+				literal := false
 				if relative {
 					if v, err := strconv.Atoi(ins.Args[ti]); err == nil {
+						literal = true
 						target, tok = norm(i + v)
 					}
 				} else {
-					target, tok = resolveTarget(i, ins.Args[ti])
+					target, tok, literal = resolveTargetInfo(i, ins.Args[ti])
 				}
 				nxt := next(i)
 				if tok {
-					n.succ = []int{target, nxt}
+					if nxt >= 0 {
+						n.succ = []int{target, nxt}
+					} else {
+						n.succ = []int{target}
+					}
+				} else if literal && nxt < 0 {
+					n.halt = true
+				} else if literal {
+					// A branch to a halt marker: only the fall-through path continues.
+					n.succ = []int{nxt}
 				} else {
 					n.indirect = true
 					n.succ = []int{nxt}
@@ -1768,7 +1819,7 @@ func deviceOperand(n *node) (dev, key string, write, known bool) {
 	// name-hash+logic, and so on. Getting this wrong is easy and it silently
 	// turns "wrote two different logics" into "wrote the same target twice".
 	switch n.op {
-	case "s", "ss", "sb", "sbn", "sbs":
+	case "s", "ss", "sb", "sbn", "sbs", "put", "putd", "sd", "clr", "clrd":
 		write = true
 		if len(n.args) > idx+1 {
 			key = dev + "." + strings.Join(n.args[idx+1:len(n.args)-1], " ")

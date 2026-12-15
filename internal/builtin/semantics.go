@@ -55,13 +55,17 @@ var semantics = map[string]Sem{
 	"setIreg":       {SideEffect: true, WritesDev: true, Barrier: true, DeviceArg: -1},
 	"ireg":          {ReadsDev: true, DeviceArg: -1},
 	"jump":          {SideEffect: true, Barrier: true, DeviceArg: -1},
+	// rand is not deterministic: evaluating it has an observable effect on the
+	// random stream, so it must not be hoisted, short-circuited away, or deleted
+	// as dead code.
+	"rand": {SideEffect: true, DeviceArg: -1},
 }
 
 // pureBuiltins are the builtins with no observable side effect and no device
 // access. They are listed explicitly so that adding a builtin forces a
 // classification decision (TestBuiltinSemantics).
 var pureBuiltins = []string{
-	"abs", "sgn", "sqrt", "exp", "log", "floor", "ceil", "round", "trunc", "rand",
+	"abs", "sgn", "sqrt", "exp", "log", "floor", "ceil", "round", "trunc",
 	"sin", "cos", "tan", "asin", "acos", "atan", "isNaN",
 	"pow", "atan2", "min", "max", "sla", "srl", "rol", "ror",
 	"ext", "ins", "clamp", "lerp", "len",

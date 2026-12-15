@@ -272,10 +272,9 @@ JSON 接口给出 `data.setup = true`。合并后的 loader 超过 128 行时自
 「拆分」与「不拆分」两种 runtime 都生成，由候选比较取**行数更短者**，所以拆分
 只会减小 runtime。
 
-**开关**：目前**没有**开关，外提是全自动、不可关闭的（现有开关只有 `--unsafe`、
-`--auto-table`、`--spill`、`--data-layout`、`--data-access`、`--dynamic-stack`、
-`--user-stack`、`--redundant-device-writes`、`--rel-jump`，环境变量
-`IC10C_NO_CHECK`/`IC10C_NO_OUTLINE`/`IC10C_NO_OPT`，均与 setup 外提无关）。
+**开关**：序言（循环外）的常量写外提仍是全自动、不可关闭的；循环内每轮无条件
+重复的常量写只在 `--extract-setup`（或环境变量 `IC10C_EXTRACT_SETUP`）时外提
+（见 `docs/plugin-api.md` 的 `data.setup` 一节）。
 
 > 语义前提：这些常量写被当作**一次性初始化**（设备状态持久）。若循环会改该
 > 设备、而序言想每 tick 复位它，外提后就不再每 tick 复位；这种情况目前只能靠

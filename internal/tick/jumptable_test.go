@@ -45,8 +45,8 @@ func TestJumpTableIdiomAnalyzed(t *testing.T) {
 	if rep.Indirect {
 		t.Errorf("table build still flagged indirect:\n%s", rep)
 	}
-	if worst > 12 {
-		// dispatch (sub/bounds×4/add/jr) + entry + body + back jump ≈ 10-11
+	if worst > 14 {
+		// dispatch (bounds + integer/NaN guard + add/jr) + entry + body + back jump
 		t.Errorf("worst tick %d above the expected honest bound:\n%s", worst, rep)
 	}
 	if worst < 8 {

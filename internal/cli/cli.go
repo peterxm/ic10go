@@ -595,6 +595,10 @@ var Commands = []Command{
 				EN: "write the result to a file instead of stdout",
 				ZH: "将结果写入文件而不是标准输出",
 			}},
+			{Long: "--stack-id", Arg: "SLOT=REFID", Desc: text{
+				EN: "fold the host-stack device-id idiom with the given ReferenceId (repeatable)",
+				ZH: "用给定的 ReferenceId 折叠宿主栈取设备 id 的惯用法（可重复）",
+			}},
 			{Long: "--mods", Arg: "[LABEL=]PATH", Desc: text{
 				EN: "also resolve prefab hashes from an in-game export (repeatable)",
 				ZH: "额外从游戏内导出解析预制体 hash（可重复）",

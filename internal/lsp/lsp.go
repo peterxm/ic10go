@@ -836,7 +836,7 @@ func baseCompletionItems() []completionItem {
 		ci("isLoadValid", 3, "condition only"),
 		ci("isStoreValid", 3, "condition only"),
 		ci("hash", 3, "compile-time CRC-32"), ci("str", 3, "display string"), ci("raw", 3, "verbatim operand"),
-		ci("jump", 3, "computed jump"), ci("ireg", 3, "indirect register"), ci("setIreg", 3, "indirect register"),
+		ci("jump", 3, "computed jump"), ci("jumpRel", 3, "computed relative jump"), ci("ireg", 3, "indirect register"), ci("setIreg", 3, "indirect register"),
 		ci("ra", 6, "special register"), ci("sp", 6, "special register"),
 	}
 	for name := range builtin.BatchModes {

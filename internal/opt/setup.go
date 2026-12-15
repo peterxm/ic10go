@@ -3,6 +3,7 @@ package opt
 import (
 	"strconv"
 
+	"ic10go/internal/builtin"
 	"ic10go/internal/ir"
 )
 
@@ -45,50 +46,46 @@ func SplitSetup(fn *ir.Function, hoistInLoop bool) *ir.Function {
 	inLoop := map[*ir.Block]bool{}
 	for _, lp := range loops {
 		inLoop[lp.header] = true
-		for b := range lp.blocks {
-			inLoop[b] = true
+		for blk := range lp.blocks {
+			inLoop[blk] = true
 		}
 	}
 
 	// A block is pre-loop when it is not inside a loop and dominates a loop
-	// header: every path that reaches the loop runs it exactly once. This
-	// covers a straight-line prologue and one guarded by a conditional (for
-	// example the data-segment sentinel check).
+	// header: every path that reaches the loop runs it exactly once.
 	preLoop := map[*ir.Block]bool{}
-	for _, b := range fn.Blocks {
-		if inLoop[b] {
+	for _, blk := range fn.Blocks {
+		if inLoop[blk] {
 			continue
 		}
 		for _, lp := range loops {
-			if dom[lp.header][b] {
-				preLoop[b] = true
+			if dom[lp.header][blk] {
+				preLoop[blk] = true
 				break
 			}
 		}
 	}
 
 	// A block runs on every iteration of a loop when it dominates each of the
-	// loop's latches (the blocks whose back edge returns to the header). Requiring
-	// it for every loop that contains the block also covers a loop that is itself
-	// entered conditionally: then no block inside it dominates the outer latch.
+	// loop's latches (the blocks whose back edge returns to the header).
 	everyIteration := map[*ir.Block]bool{}
-	for _, b := range fn.Blocks {
-		if !inLoop[b] {
+	for _, blk := range fn.Blocks {
+		if !inLoop[blk] {
 			continue
 		}
 		ok := true
 		for _, lp := range loops {
-			if !lp.blocks[b] {
+			if !lp.blocks[blk] {
 				continue
 			}
 			latches := 0
 			for _, src := range fn.Blocks {
-				for _, s := range succs[src] {
-					if s != lp.header || !dom[src][lp.header] {
+				for _, succ := range succs[src] {
+					if succ != lp.header || !dom[src][lp.header] {
 						continue
 					}
 					latches++
-					if !dom[src][b] {
+					if !dom[src][blk] {
 						ok = false
 					}
 				}
@@ -97,82 +94,307 @@ func SplitSetup(fn *ir.Function, hoistInLoop bool) *ir.Function {
 				ok = false
 			}
 		}
-		everyIteration[b] = ok
+		everyIteration[blk] = ok
+	}
+
+	// Collect every device access, including built-ins (isSet/get/put/...)
+	// and runtime-selected devices, so ordering and barrier checks do not miss
+	// accesses the raw IR instruction types do not name.
+	type access struct {
+		ins    ir.Instr
+		b      *ir.Block
+		idx    int
+		dev    string
+		read   bool
+		write  bool
+		known  bool
+		device bool
+	}
+	var accesses []access
+	unknownWrite := false
+	unknownReadInLoop := false
+	byInstr := map[ir.Instr]access{}
+	for _, blk := range fn.Blocks {
+		for idx, ins := range blk.Instrs {
+			dev, read, write, known, device := classifyDeviceAccess(ins)
+			if !device {
+				continue
+			}
+			a := access{ins: ins, b: blk, idx: idx, dev: dev, read: read, write: write, known: known, device: device}
+			accesses = append(accesses, a)
+			byInstr[ins] = a
+			if write && !known {
+				unknownWrite = true
+			}
+			if read && !known && inLoop[blk] {
+				unknownReadInLoop = true
+			}
+		}
 	}
 
 	// How each device is written across the whole function: an in-loop hoist is
-	// only safe when every write of that device is hoistable too (see above).
+	// only safe when every write of that device is hoistable too.
 	writes := map[string]int{}
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			if d, ok := deviceOfWrite(ins); ok {
-				writes[d]++
-			}
+	for _, a := range accesses {
+		if a.write && a.known {
+			writes[a.dev]++
 		}
 	}
-	hoistableWriters := map[string]int{}
-	for _, b := range fn.Blocks {
-		for _, ins := range b.Instrs {
-			d, ok := deviceOfWrite(ins)
-			if !ok || !isSetupWrite(ins) {
+	preliminary := map[ir.Instr]bool{}
+	for _, blk := range fn.Blocks {
+		for idx, ins := range blk.Instrs {
+			if !isSetupWrite(ins) {
 				continue
 			}
-			if preLoop[b] || (everyIteration[b] && writes[d] > 0) {
-				hoistableWriters[d]++
+			a, ok := byInstr[ins]
+			if !ok || !a.known {
+				continue
+			}
+			if preLoop[blk] {
+				preliminary[ins] = true
+				continue
+			}
+			if everyIteration[blk] && hoistInLoop {
+				preliminary[ins] = true
+				_ = idx
 			}
 		}
-	}
-	deviceOK := map[string]bool{}
-	for d, n := range writes {
-		deviceOK[d] = hoistableWriters[d] == n
 	}
 
-	// A device that is *read* inside a loop must keep its in-loop write: hoisting
-	// it stops the program re-asserting the value, so the read can observe
-	// whatever another writer left behind -- a behaviour change the
-	// "re-asserting the same constant each tick is redundant" rationale does not
-	// cover (review §2.6).
+	// Reads inside a loop: an in-loop write must not be hoisted past them.
 	readInLoop := map[string]bool{}
-	for _, b := range fn.Blocks {
-		if !inLoop[b] {
+	for _, a := range accesses {
+		if a.read && a.known && inLoop[a.b] {
+			readInLoop[a.dev] = true
+		}
+	}
+
+	// Group candidates by device and apply the safety rules.
+	candidates := map[ir.Instr]bool{}
+	byDev := map[string][]ir.Instr{}
+	for _, blk := range fn.Blocks {
+		for _, ins := range blk.Instrs {
+			if !preliminary[ins] {
+				continue
+			}
+			a := byInstr[ins]
+			byDev[a.dev] = append(byDev[a.dev], ins)
+		}
+	}
+	for dev, list := range byDev {
+		// Restrict in-loop candidates: all writes to this device must be
+		// hoistable, the loop must not read it, and no runtime-selected writer
+		// may target it.
+		var chosen []ir.Instr
+		for _, ins := range list {
+			a := byInstr[ins]
+			if preLoop[a.b] {
+				if unknownWrite {
+					continue
+				}
+				chosen = append(chosen, ins)
+				continue
+			}
+			if !hoistInLoop || unknownWrite || unknownReadInLoop {
+				continue
+			}
+			if !readInLoop[dev] && writes[dev] == len(list) {
+				chosen = append(chosen, ins)
+			}
+		}
+		if len(chosen) == 0 {
 			continue
 		}
-		for _, ins := range b.Instrs {
-			if d, ok := deviceOfRead(ins); ok {
-				readInLoop[d] = true
+		// All candidates for one device must be ordered by dominance (or within
+		// one block by index); otherwise their loader order is ambiguous.
+		comparable := true
+		for i := 0; i < len(chosen) && comparable; i++ {
+			ai := byInstr[chosen[i]]
+			for j := i + 1; j < len(chosen); j++ {
+				aj := byInstr[chosen[j]]
+				if ai.b == aj.b {
+					continue
+				}
+				if !dom[aj.b][ai.b] && !dom[ai.b][aj.b] {
+					comparable = false
+					break
+				}
 			}
+		}
+		if !comparable {
+			continue
+		}
+		// Every non-candidate access to this device must happen after the write
+		// (in the same block after it, or in a block dominated by the write's
+		// block). Anything that could run before the hoisted write in the
+		// original program would be reordered by the loader.
+		for _, ins := range chosen {
+			ai := byInstr[ins]
+			safe := true
+			for _, aj := range accesses {
+				if aj.dev != dev || aj.ins == ins {
+					continue
+				}
+				// Other candidates for this device are emitted in the same
+				// dominance order, so they preserve their relative order.
+				if byInstr[aj.ins].dev == dev && preliminary[aj.ins] && containsInstr(chosen, aj.ins) {
+					continue
+				}
+				if aj.b == ai.b {
+					if aj.idx <= ai.idx {
+						safe = false
+						break
+					}
+					continue
+				}
+				if !dom[aj.b][ai.b] {
+					safe = false
+					break
+				}
+			}
+			if !safe {
+				// Drop the whole device group if one write is not safe: a
+				// partial hoist could still reorder relative to the kept one.
+				chosen = nil
+				break
+			}
+		}
+		for _, ins := range chosen {
+			candidates[ins] = true
 		}
 	}
 
 	setup := ir.NewBuilder("__setup")
 	moved := 0
-	for _, b := range fn.Blocks {
-		if !preLoop[b] && !everyIteration[b] {
-			continue
+	order := reversePostorder(fn)
+	seenBlock := map[*ir.Block]bool{}
+	for _, blk := range order {
+		seenBlock[blk] = true
+	}
+	for _, blk := range fn.Blocks {
+		if !seenBlock[blk] {
+			order = append(order, blk)
 		}
-		kept := make([]ir.Instr, 0, len(b.Instrs))
-		for _, ins := range b.Instrs {
-			if !isSetupWrite(ins) {
-				kept = append(kept, ins)
+	}
+	for _, blk := range order {
+		kept := make([]ir.Instr, 0, len(blk.Instrs))
+		for _, ins := range blk.Instrs {
+			if candidates[ins] {
+				setup.Emit(ins)
+				moved++
 				continue
 			}
-			if !preLoop[b] && (!hoistInLoop || !deviceOK[deviceKey(ins)] || readInLoop[deviceKey(ins)]) {
-				// Inside a loop: only with --extract-setup, only when the device
-				// has no writer left behind, and only when the loop does not read
-				// the device it writes.
-				kept = append(kept, ins)
-				continue
-			}
-			setup.Emit(ins)
-			moved++
+			kept = append(kept, ins)
 		}
-		b.Instrs = kept
+		blk.Instrs = kept
 	}
 	if moved == 0 {
 		return nil
 	}
 	setup.SetTerm(&ir.Ret{})
 	return setup.Fn()
+}
+
+func containsInstr(list []ir.Instr, ins ir.Instr) bool {
+	for _, x := range list {
+		if x == ins {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyDeviceAccess reports whether ins reads or writes a device and names
+// the device. The final result says whether the instruction is a device access
+// at all (stack-only push/pop/peek/poke and chip housing db accesses are not).
+func classifyDeviceAccess(ins ir.Instr) (dev string, read, write, known, isDevice bool) {
+	switch x := ins.(type) {
+	case *ir.Load:
+		return "d:" + x.Dev, true, false, true, true
+	case *ir.LoadSlot:
+		if x.DevPtr != nil || x.Dev == "" {
+			return "", true, false, false, true
+		}
+		return "d:" + x.Dev, true, false, true, true
+	case *ir.LoadDyn:
+		if x.DevPtr != nil || x.Dev == "" {
+			if x.DevID != nil {
+				if id, ok := constKey(x.DevID); ok {
+					return "id:" + id, true, false, true, true
+				}
+			}
+			return "", true, false, false, true
+		}
+		return "d:" + x.Dev, true, false, true, true
+	case *ir.Store:
+		return "d:" + x.Dev, false, true, true, true
+	case *ir.StoreSlot:
+		if x.DevPtr != nil || x.Dev == "" {
+			return "", false, true, false, true
+		}
+		return "d:" + x.Dev, false, true, true, true
+	case *ir.StoreDyn:
+		if x.DevPtr != nil || x.Dev == "" {
+			if x.DevID != nil {
+				if id, ok := constKey(x.DevID); ok {
+					return "id:" + id, false, true, true, true
+				}
+			}
+			return "", false, true, false, true
+		}
+		return "d:" + x.Dev, false, true, true, true
+	case *ir.Batch:
+		switch x.Kind {
+		case ir.BatchLoad, ir.BatchLoadName, ir.BatchLoadSlot, ir.BatchLoadNameSlot:
+			if devKey, nameKey, ok := batchKeys(x); ok {
+				return "b:" + devKey + "/" + nameKey, true, false, true, true
+			}
+			return "", true, false, false, true
+		case ir.BatchStore, ir.BatchStoreName, ir.BatchStoreSlot:
+			if devKey, nameKey, ok := batchKeys(x); ok {
+				return "b:" + devKey + "/" + nameKey, false, true, true, true
+			}
+			return "", false, true, false, true
+		}
+	case *ir.Builtin:
+		sem := builtin.SemOf(x.Name)
+		if !sem.ReadsDev && !sem.WritesDev {
+			return "", false, false, false, false
+		}
+		if x.Name == "push" || x.Name == "pop" || x.Name == "peek" || x.Name == "poke" {
+			return "", false, false, false, false
+		}
+		if x.Name == "get" || x.Name == "put" {
+			if len(x.Args) >= 1 {
+				if d, ok := x.Args[0].(*ir.Device); ok {
+					if d.Name == "db" {
+						return "", false, false, false, false
+					}
+					return "d:" + d.Name, x.Name == "get", x.Name == "put", true, true
+				}
+			}
+			return "", x.Name == "get", x.Name == "put", false, true
+		}
+		if sem.DeviceArg >= 0 && sem.DeviceArg < len(x.Args) {
+			if d, ok := x.Args[sem.DeviceArg].(*ir.Device); ok {
+				if d.Name == "db" {
+					return "", sem.ReadsDev, sem.WritesDev, false, false
+				}
+				return "d:" + d.Name, sem.ReadsDev, sem.WritesDev, true, true
+			}
+		}
+		return "", sem.ReadsDev, sem.WritesDev, false, true
+	}
+	return "", false, false, false, false
+}
+
+func batchKeys(x *ir.Batch) (dev, name string, ok bool) {
+	dev, ok1 := constKey(x.Device)
+	name, ok2 := constKey(x.Name)
+	if !ok1 || !ok2 {
+		return "", "", false
+	}
+	return dev, name, true
 }
 
 // isSetupWrite reports whether ins is a device write with all-constant operands.

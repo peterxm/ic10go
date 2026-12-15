@@ -124,7 +124,7 @@ func isHaltBlock(b *ir.Block) bool {
 		return false
 	}
 	jd, ok := b.Term.(*ir.JmpDyn)
-	if !ok || jd.Table != nil {
+	if !ok || jd.Table != nil || jd.Relative {
 		return false
 	}
 	c, ok := jd.Target.(*ir.Const)
@@ -440,6 +440,8 @@ func layoutLines(fn *ir.Function, colors map[*ir.Reg]int, spillDB, legacyByID, n
 				for _, tb := range t.Table {
 					lines = append(lines, line{text: "j ", target: tb, fn: b.Func, table: true, src: curSrc})
 				}
+			} else if t.Relative {
+				add("jr "+valueText(t.Target, colors), nil, b.Func)
 			} else {
 				add("j "+valueText(t.Target, colors), nil, b.Func)
 			}
@@ -1258,6 +1260,15 @@ var invertedBranch = map[string]string{
 // has no inverse for it -- `bdnvl`/`bdnvs` have none, but they still fall
 // through to the same line either way.
 func isJumpOrBranch(text string) bool {
+	mnemonic := text
+	if sp := strings.IndexByte(text, ' '); sp >= 0 {
+		mnemonic = text[:sp]
+	}
+	// A conditional call (`b<cond>al`) writes ra when taken even when its target
+	// is the next line, so it is not a no-op branch.
+	if strings.HasSuffix(mnemonic, "al") {
+		return false
+	}
 	return strings.HasPrefix(text, "j ") || strings.HasPrefix(text, "b")
 }
 

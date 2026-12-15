@@ -111,7 +111,8 @@ namespace Ic10Go.Exporter
                     continue;
 
                 var device = ScanDevice(thing, logicable, name);
-                if (device != null && (device.Properties.Count > 0 || device.SlotProperties.Count > 0 || device.Slots.Count > 0))
+                if (device != null && (device.Properties.Count > 0 || device.SlotProperties.Count > 0 ||
+                                       device.Slots.Count > 0 || device.Memory != null))
                     devices.Add(device);
             }
 

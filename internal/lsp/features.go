@@ -1205,7 +1205,7 @@ var specialBuiltins = map[string]bool{
 	"read": true, "write": true, "readDev": true, "writeDev": true,
 	"readById": true, "writeById": true, "readDevSlot": true, "writeDevSlot": true,
 	"readByIdSlot": true, "writeByIdSlot": true,
-	"jump": true, "ireg": true, "setIreg": true,
+	"jump": true, "jumpRel": true, "ireg": true, "setIreg": true,
 	"isLoadValid": true, "isStoreValid": true,
 }
 
@@ -2036,7 +2036,10 @@ func loaderLineCount(loaders []string) int {
 		if chunk == "" {
 			continue
 		}
-		n += strings.Count(chunk, "\n") + 1
+		n += strings.Count(chunk, "\n")
+		if !strings.HasSuffix(chunk, "\n") {
+			n++
+		}
 	}
 	return n
 }

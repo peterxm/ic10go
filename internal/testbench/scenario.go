@@ -243,7 +243,15 @@ func (r *Runner) runCase(cs Case, chip any, force bool) CaseResult {
 			return env(err)
 		}
 		for k, want := range cs.Expect {
-			g, ok := got[k]
+			port, logic, err := splitKey(k)
+			if err != nil {
+				return CaseResult{Name: name, Err: err.Error(), Env: true}
+			}
+			normKey := port + "." + logic
+			g, ok := got[normKey]
+			if !ok {
+				g, ok = got[k]
+			}
 			if !ok {
 				res.Failures = append(res.Failures, Failure{Key: k, Want: fmtNum(want), Got: "?"})
 			} else if !closeEnough(want, g) {
@@ -290,9 +298,9 @@ func (c *Client) GetValues(reads []DeviceRead, chip any) (map[string]float64, er
 	}
 	var res struct {
 		Values []struct {
-			Port  string   `json:"port"`
-			Logic string   `json:"logic"`
-			Value *float64 `json:"value"`
+			Port  string `json:"port"`
+			Logic string `json:"logic"`
+			Value *Num   `json:"value"`
 		} `json:"values"`
 	}
 	if err := c.CallInto("get", args, &res); err != nil {
@@ -303,7 +311,7 @@ func (c *Client) GetValues(reads []DeviceRead, chip any) (map[string]float64, er
 		if v.Value == nil {
 			continue
 		}
-		out[v.Port+"."+v.Logic] = *v.Value
+		out[v.Port+"."+v.Logic] = float64(*v.Value)
 	}
 	return out, nil
 }

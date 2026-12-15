@@ -630,6 +630,12 @@ func (s *structurer) emitBlock(i, end, suppress int) int {
 		}
 		return i + 1
 	}
+	if t == suppress {
+		if expr, ok := s.d.branchExpr(cond, term); ok {
+			s.line(fmt.Sprintf("if %s { continue }", expr))
+		}
+		return i + 1
+	}
 	if t > i && t <= end {
 		return s.emitIf(i, t, end, term, cond)
 	}
@@ -704,16 +710,19 @@ func (s *structurer) emitLoop(lp *sLoop) {
 	if header.term != nil && len(header.insns) == 0 {
 		if cond, _, withRA, ok := ic10asm.BranchInfo(header.term.op); ok && !withRA {
 			if t, ok := s.labelIndex(*header.term); ok && t > lp.end {
-				// while-style loop: for cond { ... }
-				if expr, ok := s.d.branchExpr(cond, *header.term); ok {
-					s.line(fmt.Sprintf("for %s {", expr))
-					s.indent++
-					s.visit(lp.header)
-					s.emitLabels(header)
-					s.emitRegion(lp.header+1, lp.end+1, -1)
-					s.indent--
-					s.line("}")
-					return
+				// while-style loop: the branch leaves the loop when cond is true,
+				// so the loop condition is its inverse. The header label/back edge
+				// is implicit in `for`.
+				if inv, ok := invertCond(cond); ok {
+					if expr, ok := s.d.branchExpr(inv, *header.term); ok {
+						s.line(fmt.Sprintf("for %s {", expr))
+						s.indent++
+						s.visit(lp.header)
+						s.emitRegion(lp.header+1, lp.end+1, lp.header)
+						s.indent--
+						s.line("}")
+						return
+					}
 				}
 			}
 		}
@@ -742,12 +751,17 @@ func (s *structurer) emitLoopBody(lp *sLoop) {
 				}
 				if i == lp.end {
 					// The latch's back edge is the loop's normal
-					// iteration; falling through exits the loop.
+					// iteration; falling through exits the loop. Even when the
+					// branch condition has no inverse (e.g. bnan), keep the exit:
+					// `if cond { continue }; break` is exact for any boolean cond.
 					if cond, _, _, ok := ic10asm.BranchInfo(b.term.op); ok {
 						if inv, ok := invertCond(cond); ok {
 							if expr, ok := s.d.branchExpr(inv, *b.term); ok {
 								s.line(fmt.Sprintf("if %s { break }", expr))
 							}
+						} else if expr, ok := s.d.branchExpr(cond, *b.term); ok {
+							s.line(fmt.Sprintf("if %s { continue }", expr))
+							s.line("break")
 						}
 					}
 				} else if cond, _, _, ok := ic10asm.BranchInfo(b.term.op); ok {

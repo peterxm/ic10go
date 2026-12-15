@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"sort"
 	"strconv"
 
 	"ic10go/internal/ast"
@@ -215,7 +216,7 @@ func CheckWithOptions(file *ast.File, diags *diag.Bag, opts Options) *Info {
 			switch {
 			case len(d.Results) > 0:
 				fi.Results = len(d.Results)
-			case d.Result != "":
+			case d.Result != "" && d.Result != "void":
 				fi.Results = 1
 			}
 			seen := map[string]bool{}
@@ -232,7 +233,7 @@ func CheckWithOptions(file *ast.File, diags *diag.Bag, opts Options) *Info {
 				if len(d.Params) != 0 {
 					diags.Errorf(d.Name.Pos(), "main must not take parameters")
 				}
-				if d.Result != "" {
+				if d.Result != "" || len(d.Results) > 0 {
 					diags.Errorf(d.Name.Pos(), "main must not return a value")
 				}
 				info.Main = d
@@ -439,7 +440,13 @@ func collectTableSwitches(info *Info, diags *diag.Bag, opts Options) {
 	if maxSize <= 0 {
 		maxSize = 64
 	}
-	for _, fi := range info.Funcs {
+	names := make([]string, 0, len(info.Funcs))
+	for name := range info.Funcs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fi := info.Funcs[name]
 		if fi.Decl.Body != nil {
 			walkStmts(fi.Decl.Body.List, func(s *ast.SwitchStmt) {
 				switch {
@@ -526,6 +533,13 @@ func buildTableSwitch(info *Info, s *ast.SwitchStmt, diags *diag.Bag, explicit b
 		if e.val > hi {
 			hi = e.val
 		}
+	}
+	seen := map[int]bool{}
+	for _, e := range entries {
+		if seen[e.val] {
+			return fail(s.Pos(), "table switch has duplicate case %d", e.val)
+		}
+		seen[e.val] = true
 	}
 	if hi-lo+1 != len(entries) {
 		return fail(s.Pos(), "table switch cases must be dense (%d..%d)", lo, hi)
@@ -1452,6 +1466,9 @@ func walkBody(body *ast.BlockStmt, funcExpr func(ast.Expr), funcStmt func(ast.St
 			}
 		case *ast.ReturnStmt:
 			expr(v.Result)
+			for _, r := range v.Results {
+				expr(r)
+			}
 		case *ast.DeclStmt:
 			switch d := v.Decl.(type) {
 			case *ast.VarDecl:

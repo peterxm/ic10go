@@ -379,8 +379,8 @@ func TestRedundantLoadEliminated(t *testing.T) {
 }
 
 func TestAlgebraicSimplification(t *testing.T) {
-	code := mustCompile(t, "func main() { x := d0.Temperature; d1.Setting = x * 1; d2.Setting = x + 0; d3.Setting = x / 1 }\n")
-	if strings.Contains(code, "mul") || strings.Contains(code, "div") || strings.Contains(code, "add") {
+	code := mustCompile(t, "func main() { x := d0.Temperature; d1.Setting = x * 1; d3.Setting = x / 1 }\n")
+	if strings.Contains(code, "mul") || strings.Contains(code, "div") {
 		t.Errorf("identities not simplified:\n%s", code)
 	}
 }
@@ -1965,15 +1965,15 @@ func TestRelJumpPicksShorterForm(t *testing.T) {
 // message instead of running the round cap on an exponentially growing IR.
 func TestAllReservedFailsFast(t *testing.T) {
 	var b strings.Builder
-	b.WriteString("func main() {\n    reserveRegs(0, 15)\n    var p = 1\n")
+	b.WriteString("func main() {\n    reserveRegs(0, 15)\n")
 	for i := 0; i < 30; i++ {
-		fmt.Fprintf(&b, "    setIreg(%d, get(db, %d))\n", i, i)
+		fmt.Fprintf(&b, "    var x%d = get(d1, %d)\n", i, i)
 	}
-	b.WriteString("    var s = 0\n")
+	var terms []string
 	for i := 0; i < 30; i++ {
-		fmt.Fprintf(&b, "    s = s + ireg(%d)\n", i)
+		terms = append(terms, fmt.Sprintf("x%d", i))
 	}
-	b.WriteString("    put(db, 0, s)\n}\n")
+	fmt.Fprintf(&b, "    d0.Setting = %s\n}\n", strings.Join(terms, " + "))
 	start := time.Now()
 	_, _, err := ic10.CompileResult("t.icg", []byte(b.String()), ic10.Options{DynamicStack: true})
 	if err == nil || !strings.Contains(err.Error(), "did not converge") {

@@ -279,8 +279,29 @@ func promoteSlot(fn *ir.Function, slot int, tracked map[ir.Instr]int) bool {
 	// promoted write to it, the value in memory is stale (the write lives in a
 	// register), so the slot must stay in memory. A pop before any write reads
 	// the initial value, which matches the register's initial 0, so it is fine.
+	// Use may-definedness here: a write on only one predecessor path is still
+	// enough to make the memory copy stale on that path.
+	maybeIn := map[*ir.Block]bool{}
+	maybeOut := map[*ir.Block]bool{}
+	for changed := true; changed; {
+		changed = false
+		for _, b := range fn.Blocks {
+			in := false
+			for _, p := range b.Preds {
+				if maybeOut[p] {
+					in = true
+					break
+				}
+			}
+			out := in || blockDefines(b, slot)
+			if in != maybeIn[b] || out != maybeOut[b] {
+				maybeIn[b], maybeOut[b] = in, out
+				changed = true
+			}
+		}
+	}
 	for _, b := range fn.Blocks {
-		def := definedIn[b]
+		def := maybeIn[b]
 		for _, ins := range b.Instrs {
 			if popReadSlot(ins, spAt(tracked, ins)) == slot && def {
 				return false

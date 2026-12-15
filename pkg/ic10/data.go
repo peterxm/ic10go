@@ -143,6 +143,12 @@ func analyzeWithOptions(name string, src []byte, opts Options) (*sema.Info, erro
 	if diags.HasErrors() {
 		return nil, fmt.Errorf("parse errors")
 	}
+	if opts.Imports {
+		expandImports(tree, name, opts.LibDirs, diags)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("import errors")
+		}
+	}
 	info := sema.CheckWithOptions(tree, diags, sema.Options{
 		FixedDataBase: fixedDataBase(opts),
 		AutoTable:     opts.AutoTable,

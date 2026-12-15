@@ -438,8 +438,13 @@ type JmpRA struct{}
 // is a jump table: the codegen emits one `j <target>` per entry right after the
 // dispatch and jumps into it with `Target` holding the case index.
 type JmpDyn struct {
-	Target Value
-	Table  []*Block
+	Target   Value
+	Table    []*Block
+	Relative bool
+	// All lists every block for an unresolved computed jump: the target line is
+	// not known at compile time, so control may reach any block and layout/DCE
+	// must keep all of them.
+	All []*Block
 }
 
 // BrValid branches when a device load/store is invalid (IC10 bdnvl/bdnvs). Dev
@@ -662,6 +667,9 @@ func (f *Function) BuildCFG() {
 		}
 	}
 }
+
+// LabelRefID exports labelRefID for the lowering pass.
+func LabelRefID(raw string) (int, bool) { return labelRefID(raw) }
 
 // labelRefID extracts the block id from a label-reference placeholder produced
 // by LabelRef, reporting false for anything else.

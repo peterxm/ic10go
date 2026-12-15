@@ -1718,9 +1718,24 @@ func benchState(addr string, chip any, all, asJSON bool) int {
 	}
 	if st.Stack != nil {
 		fmt.Printf("stack  sp=%d size=%d\n", st.Stack.SP, st.Stack.Size)
-		for i := 0; i <= st.Stack.SP; i++ {
-			if v, ok := st.Stack.Values[strconv.Itoa(i)]; ok && v != nil && *v != 0 {
-				fmt.Printf("       [%d] = %v\n", i, v)
+		if all {
+			keys := make([]int, 0, len(st.Stack.Values))
+			for k := range st.Stack.Values {
+				if i, err := strconv.Atoi(k); err == nil {
+					keys = append(keys, i)
+				}
+			}
+			sort.Ints(keys)
+			for _, i := range keys {
+				if v := st.Stack.Values[strconv.Itoa(i)]; v != nil && *v != 0 {
+					fmt.Printf("       [%d] = %v\n", i, v)
+				}
+			}
+		} else {
+			for i := 0; i <= st.Stack.SP; i++ {
+				if v, ok := st.Stack.Values[strconv.Itoa(i)]; ok && v != nil && *v != 0 {
+					fmt.Printf("       [%d] = %v\n", i, v)
+				}
 			}
 		}
 	}

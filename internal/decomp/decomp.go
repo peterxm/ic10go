@@ -504,12 +504,8 @@ func (d *decompiler) allRegisters(lines []icLine) []string {
 	for _, l := range lines {
 		for _, a := range l.args {
 			r := d.resolve(a)
-			if isDirectReg(r) {
-				set[r] = true
-			} else if isIndirect(r) {
-				if ptr := strings.TrimPrefix(r, "r"); isDirectReg(ptr) {
-					set[ptr] = true
-				}
+			for _, rr := range operandRegs(r) {
+				set[rr] = true
 			}
 		}
 	}
@@ -519,6 +515,32 @@ func (d *decompiler) allRegisters(lines []icLine) []string {
 	}
 	sort.Slice(regs, func(i, j int) bool { return regNum(regs[i]) < regNum(regs[j]) })
 	return regs
+}
+
+// operandRegs returns every physical register named by an operand, including
+// the port register in drN and the pointer register in rrN/rrrN.
+func operandRegs(s string) []string {
+	var out []string
+	add := func(r string) {
+		if isDirectReg(r) {
+			out = append(out, r)
+		}
+	}
+	if isDirectReg(s) {
+		add(s)
+	}
+	if len(s) >= 2 && s[0] == 'd' {
+		rest := s[1:]
+		if isDirectReg(rest) {
+			add(rest)
+		} else if _, base, ok := ic10asm.IndirectParts(rest); ok {
+			add(base)
+		}
+	}
+	if _, base, ok := ic10asm.IndirectParts(s); ok {
+		add(base)
+	}
+	return out
 }
 
 // readFirstRegisters returns the direct registers that are read before being
@@ -544,8 +566,10 @@ func (d *decompiler) readFirstRegisters(lines []icLine) []string {
 				continue
 			}
 			r := d.resolve(a)
-			if isDirectReg(r) && !written[r] {
-				readFirst[r] = true
+			for _, rr := range operandRegs(r) {
+				if !written[rr] {
+					readFirst[rr] = true
+				}
 			}
 		}
 		if hasDest {

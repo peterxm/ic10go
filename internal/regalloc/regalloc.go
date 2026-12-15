@@ -482,7 +482,16 @@ func (s *spiller) rewriteInstr(ins ir.Instr, out *[]ir.Instr) {
 		*out = append(*out, ins)
 		return
 	}
+	// ins reads its destination as the base value (read-modify-write), so the
+	// old spilled value has to be loaded into the fresh destination first.
+	oldValueUsed := false
+	if bi, ok := ins.(*ir.Builtin); ok && bi.Name == "ins" {
+		oldValueUsed = true
+	}
 	t := s.fn.NewReg("spill")
+	if oldValueUsed {
+		*out = append(*out, &ir.LoadSpill{Dst: t, Slot: s.slotOf(d)})
+	}
 	setInstrDef(ins, t)
 	*out = append(*out, ins)
 	*out = append(*out, &ir.StoreSpill{Slot: s.slotOf(d), Src: t})
@@ -567,6 +576,7 @@ func replaceInstrUses(i ir.Instr, f func(ir.Value) ir.Value) {
 		v.DevPtr = f(v.DevPtr)
 		v.DevID = f(v.DevID)
 		v.Logic = f(v.Logic)
+		v.Reagent = f(v.Reagent)
 	case *ir.StoreDyn:
 		v.DevPtr = f(v.DevPtr)
 		v.DevID = f(v.DevID)

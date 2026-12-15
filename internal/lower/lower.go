@@ -148,6 +148,7 @@ func Lower(info *sema.Info, diags *diag.Bag, opts Options) *ir.Function {
 		scope[name] = &ir.Const{Raw: raw}
 	}
 	l.scopes = append(l.scopes, scope)
+	l.pushScope() // main's body has its own lexical scope; functions see only globals
 
 	if info.Main != nil {
 		l.notePos(info.Main.Pos())
@@ -165,6 +166,7 @@ func Lower(info *sema.Info, diags *diag.Bag, opts Options) *ir.Function {
 	}
 	l.b.SetBlock(end)
 	l.b.SetTerm(&ir.Ret{})
+	l.popScope() // back to globals for outlined function bodies
 
 	// Emit the bodies of outlined functions once, after the main flow. Lowering
 	// one body can discover another outlined callee (a non-leaf body calls an
@@ -181,6 +183,77 @@ func Lower(info *sema.Info, diags *diag.Bag, opts Options) *ir.Function {
 	}
 
 	fn := l.b.Fn()
+	// An unresolved computed jump (jump(reg)) could target any instruction. If
+	// we can see it only carries label values / ra (the decompiled call-return
+	// idiom), keep just those label blocks reachable; otherwise it could be any
+	// line number and every block must stay reachable for layout/DCE.
+	blockByID := map[int]*ir.Block{}
+	for _, blk := range fn.Blocks {
+		blockByID[blk.ID] = blk
+	}
+	defsByReg := map[*ir.Reg][]ir.Instr{}
+	for _, blk := range fn.Blocks {
+		for _, ins := range blk.Instrs {
+			if d := ir.DefOf(ins); d != nil {
+				defsByReg[d] = append(defsByReg[d], ins)
+			}
+		}
+	}
+	for _, blk := range fn.Blocks {
+		jd, ok := blk.Term.(*ir.JmpDyn)
+		if !ok || jd.Relative || len(jd.Table) != 0 {
+			continue
+		}
+		if c, isConst := jd.Target.(*ir.Const); isConst && c.Raw == "" && c.Special == "" && int(c.V) == 9999 {
+			continue // halt marker
+		}
+		targetReg, isReg := jd.Target.(*ir.Reg)
+		if !isReg {
+			jd.All = append([]*ir.Block(nil), fn.Blocks...)
+			continue
+		}
+		wild := false
+		var targets []*ir.Block
+		for _, ins := range defsByReg[targetReg] {
+			switch v := ins.(type) {
+			case *ir.Assign:
+				switch src := v.Src.(type) {
+				case *ir.Reg:
+					// another register copy (e.g. the value moved out of ra)
+				case *ir.Const:
+					if id, ok := ir.LabelRefID(src.Raw); ok {
+						if tb := blockByID[id]; tb != nil {
+							targets = append(targets, tb)
+						}
+					} else if src.Raw == "" && src.Special == "" && src.V == 9999 {
+						// halt marker
+					} else if src.Raw == "" && src.Special == "" {
+						// A numeric 0 comes from a variable's zero initializer
+						// (the real target is assigned a label/ra value before
+						// the jump); nonzero numeric targets could address any
+						// line, so keep every block.
+						if src.V != 0 {
+							wild = true
+						}
+					} else {
+						wild = true // unknown raw/special address
+					}
+				default:
+					wild = true
+				}
+			case *ir.LoadSpecial:
+				// `x := ra` is the subroutine return idiom; calls already carry
+				// their return edge.
+			default:
+				wild = true
+			}
+		}
+		if wild {
+			jd.All = append([]*ir.Block(nil), fn.Blocks...)
+		} else {
+			jd.All = targets
+		}
+	}
 	fn.SrcLines = l.srcLines
 	fn.SrcTerms = l.srcTerms
 	fn.UserStackManual = l.userStackMax
@@ -326,6 +399,26 @@ type lowerer struct {
 	userStackDyn bool
 	// userStackUses records every explicit access for the partition check.
 	userStackUses []ir.UserStackUse
+	// tmpSeq names compiler-generated locals used to snapshot LHS subexpressions.
+	tmpSeq int
+}
+
+func (l *lowerer) freshTemp() string {
+	for {
+		l.tmpSeq++
+		name := "__lhs" + strconv.Itoa(l.tmpSeq)
+		if _, exists := l.lookup(name); !exists {
+			return name
+		}
+	}
+}
+
+// resultType returns the declared result type of fi, treating void as no value.
+func resultType(fi *sema.FuncInfo) string {
+	if fi.Decl.Result == "void" {
+		return ""
+	}
+	return fi.Decl.Result
 }
 
 // funcName is the source function currently being lowered ("" for main).
@@ -442,7 +535,7 @@ func (l *lowerer) tryPopBank(list []ast.Stmt, i int) (int, bool) {
 // popAssignName matches `x := pop()` / `x = pop()` and returns x.
 func popAssignName(s ast.Stmt) (string, bool) {
 	a, ok := s.(*ast.AssignStmt)
-	if !ok || (a.Op != token.Define && a.Op != token.Assign) {
+	if !ok || a.Op != token.Define {
 		return "", false
 	}
 	id, ok := a.Lhs.(*ast.Ident)
@@ -737,18 +830,21 @@ func (l *lowerer) lowerAssign(s *ast.AssignStmt) {
 		l.lowerTupleAssign(s, tup)
 		return
 	}
-	// Compound assignment is desugared into load-op-store.
+	// Compound assignment is desugared into load-op-store. Resolve the target
+	// once, before the RHS, so side-effecting index expressions are evaluated
+	// exactly once and in lexical order.
 	if s.Op != token.Assign && s.Op != token.Define {
 		op, ok := compoundBinOp(s.Op)
 		if !ok {
 			l.diags.Errorf(s.Pos(), "unsupported assignment operator %s", s.Op)
 			return
 		}
-		cur := l.lowerExpr(s.Lhs)
+		lhs := l.prepareTarget(s.Lhs)
+		cur := l.lowerExpr(lhs)
 		rhs := l.lowerExpr(s.Rhs)
 		res := l.b.NewReg("assign")
 		l.emitBin(op, res, cur, rhs)
-		l.storeTo(s.Lhs, res)
+		l.storeTo(lhs, res)
 		return
 	}
 
@@ -796,7 +892,9 @@ func (l *lowerer) lowerAssign(s *ast.AssignStmt) {
 		l.b.Emit(&ir.Assign{Dst: r, Src: l.lowerExpr(s.Rhs)})
 		return
 	}
-	l.storeTo(s.Lhs, l.lowerExpr(s.Rhs))
+	lhs := l.prepareTarget(s.Lhs)
+	val := l.lowerExpr(s.Rhs)
+	l.storeTo(lhs, val)
 }
 
 // lowerTupleAssign handles `x, y := f()` / `x, y = f()`: the right side must be
@@ -877,10 +975,58 @@ func (l *lowerer) lowerIncDec(s *ast.IncDecStmt) {
 	if s.Op == token.MinusMinus {
 		op = ir.Sub
 	}
-	cur := l.lowerExpr(s.X)
+	lhs := l.prepareTarget(s.X)
+	cur := l.lowerExpr(lhs)
 	res := l.b.NewReg("incdec")
 	l.emitBin(op, res, cur, &ir.Const{V: 1})
-	l.storeTo(s.X, res)
+	l.storeTo(lhs, res)
+}
+
+// snapshotTargetExpr evaluates an index/address expression once into a local
+// temporary before the RHS is evaluated, preserving Go-style left-to-right
+// order and preventing double evaluation in compound assignments.
+func (l *lowerer) snapshotTargetExpr(e ast.Expr) ast.Expr {
+	switch e.(type) {
+	case nil, *ast.NumberLit, *ast.BoolLit, *ast.SpecialLit, *ast.Ident, *ast.DeviceLit, *ast.StringLit:
+		return e
+	}
+	r := l.b.NewReg("lhs")
+	l.b.Emit(&ir.Assign{Dst: r, Src: l.lowerExpr(e)})
+	name := l.freshTemp()
+	l.bind(name, r)
+	return &ast.Ident{Name: name}
+}
+
+// prepareTarget rewrites an assignment target so side-effecting index/address
+// subexpressions are evaluated once before the RHS.
+func (l *lowerer) prepareTarget(e ast.Expr) ast.Expr {
+	switch t := e.(type) {
+	case *ast.SelectorExpr:
+		if idx, ok := t.X.(*ast.IndexExpr); ok {
+			if sel, ok := idx.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "slot" {
+				newIdxExpr := l.snapshotTargetExpr(idx.Index)
+				if newIdxExpr != idx.Index {
+					idxCopy := *idx
+					idxCopy.Index = newIdxExpr
+					tCopy := *t
+					tCopy.X = &idxCopy
+					return &tCopy
+				}
+			}
+		}
+		return t
+	case *ast.IndexExpr:
+		if _, _, ok := l.stackOf(t); ok {
+			newAddr := l.snapshotTargetExpr(t.Index)
+			if newAddr != t.Index {
+				cp := *t
+				cp.Index = newAddr
+				return &cp
+			}
+		}
+		return t
+	}
+	return e
 }
 
 // storeTo writes a value to an assignment target (identifier, device or slot).
@@ -912,7 +1058,7 @@ func (l *lowerer) storeTo(target ast.Expr, val ir.Value) {
 	case *ast.SelectorExpr:
 		// Bus slot: `Bus.slot = v` writes a named network channel.
 		if id, ok := t.X.(*ast.Ident); ok {
-			if bi, isBus := l.info.Buses[id.Name]; isBus {
+			if bi, isBus := l.busLookup(id.Name); isBus {
 				ch, isSlot := bi.Slots[t.Sel.Name]
 				if !isSlot {
 					l.diags.Errorf(t.Sel.Pos(), "bus %q has no slot %q", id.Name, t.Sel.Name)
@@ -1213,7 +1359,7 @@ func unrollUnsafe(body *ast.BlockStmt, name string) bool {
 			if id, ok := v.X.(*ast.Ident); ok && id.Name == name {
 				unsafe = true
 			}
-		case *ast.BreakStmt, *ast.ContinueStmt, *ast.GotoStmt, *ast.CallStmt,
+		case *ast.LabelStmt, *ast.BreakStmt, *ast.ContinueStmt, *ast.GotoStmt, *ast.CallStmt,
 			*ast.RetStmt, *ast.ReturnStmt, *ast.ForStmt, *ast.RangeStmt:
 			unsafe = true
 		}
@@ -1292,6 +1438,19 @@ func (l *lowerer) lowerRange(s *ast.RangeStmt) {
 			Rhs:      valueExpr,
 		}
 		body = &ast.BlockStmt{NodeBase: base, List: append([]ast.Stmt{valueAssign}, s.Body.List...)}
+	}
+	// A constant bound keeps the constant expression so loop unrolling still
+	// recognises it. A runtime bound is snapshotted once, before the loop, so
+	// mutating it in the body cannot change the iteration count.
+	if v, ok := sema.Eval(bound, l.constEnv()); ok {
+		bound = &ast.NumberLit{NodeBase: base, Value: v}
+	} else {
+		boundVal := l.lowerExpr(bound)
+		snap := l.b.NewReg("rangebound")
+		l.b.Emit(&ir.Assign{Dst: snap, Src: boundVal})
+		boundName := l.freshTemp()
+		l.bind(boundName, snap)
+		bound = &ast.Ident{NodeBase: base, Name: boundName}
 	}
 	l.lowerFor(&ast.ForStmt{
 		NodeBase: base,
@@ -1387,14 +1546,12 @@ func (l *lowerer) lowerSwitch(s *ast.SwitchStmt) {
 				if re, ok := ce.(*ast.RangeExpr); ok {
 					lo := l.lowerExpr(re.Lo)
 					hi := l.lowerExpr(re.Hi)
-					lt := l.b.NewReg("swlt")
-					l.b.Emit(&ir.Cmp{Cond: ir.Lt, Dst: lt, A: tag, B: lo})
+					// Both branch tests are false for NaN, so NaN falls through to
+					// the next case/default rather than matching the range.
 					mid := l.newBlock()
-					l.b.SetTerm(&ir.Br{Cond: ir.NonZero, A: lt, Then: next, Else: mid})
+					l.b.SetTerm(&ir.Br{Cond: ir.Lt, A: tag, B: lo, Then: next, Else: mid})
 					l.b.SetBlock(mid)
-					gt := l.b.NewReg("swgt")
-					l.b.Emit(&ir.Cmp{Cond: ir.Gt, Dst: gt, A: tag, B: hi})
-					l.b.SetTerm(&ir.Br{Cond: ir.NonZero, A: gt, Then: next, Else: bodyBlocks[i]})
+					l.b.SetTerm(&ir.Br{Cond: ir.Le, A: tag, B: hi, Then: bodyBlocks[i], Else: next})
 				} else {
 					v := l.lowerExpr(ce)
 					cmp := l.b.NewReg("swcmp")
@@ -1477,6 +1634,13 @@ func (l *lowerer) lowerJumpTable(s *ast.SwitchStmt, label string) bool {
 			hi = e.val
 		}
 	}
+	seen := map[int]bool{}
+	for _, e := range entries {
+		if seen[e.val] {
+			return false // duplicate case with a missing value
+		}
+		seen[e.val] = true
+	}
 	if hi-lo+1 != len(entries) {
 		return false // must be dense
 	}
@@ -1509,8 +1673,14 @@ func (l *lowerer) lowerJumpTable(s *ast.SwitchStmt, label string) bool {
 	l.b.Emit(&ir.Cmp{Cond: ir.Lt, Dst: lt, A: idx, B: &ir.Const{V: 0}})
 	gt := l.b.NewReg("jgt")
 	l.b.Emit(&ir.Cmp{Cond: ir.Gt, Dst: gt, A: idx, B: &ir.Const{V: float64(hi - lo)}})
-	bad := l.b.NewReg("jbad")
-	l.emitBin(ir.BitOr, bad, lt, gt)
+	bad0 := l.b.NewReg("jbad")
+	l.emitBin(ir.BitOr, bad0, lt, gt)
+	tr := l.b.NewReg("jtrunc")
+	l.b.Emit(&ir.Builtin{Name: "trunc", Dst: tr, Args: []ir.Value{tag}})
+	nonInt := l.b.NewReg("jfrac")
+	l.b.Emit(&ir.Cmp{Cond: ir.Ne, Dst: nonInt, A: tag, B: tr})
+	bad := l.b.NewReg("jbad2")
+	l.emitBin(ir.BitOr, bad, bad0, nonInt)
 	defaultB := l.newBlock()
 	tableB := l.newBlock()
 	l.b.SetTerm(&ir.Br{Cond: ir.NonZero, A: bad, Then: defaultB, Else: tableB})
@@ -1559,8 +1729,17 @@ func (l *lowerer) lowerTableSwitch(s *ast.SwitchStmt, ts *sema.TableSwitch, labe
 	l.b.Emit(&ir.Cmp{Cond: ir.Lt, Dst: lt, A: tag, B: &ir.Const{V: float64(ts.Low)}})
 	gt := l.b.NewReg("swgt")
 	l.b.Emit(&ir.Cmp{Cond: ir.Gt, Dst: gt, A: tag, B: &ir.Const{V: float64(ts.High)}})
-	bad := l.b.NewReg("swbad")
-	l.emitBin(ir.BitOr, bad, lt, gt)
+	bad0 := l.b.NewReg("swbad")
+	l.emitBin(ir.BitOr, bad0, lt, gt)
+	// Fractional tags are not table indices, and NaN must not pass the bounds
+	// tests (`NaN < x` and `NaN > x` are both false). `tag != trunc(tag)` is
+	// true for both fractional and NaN tags.
+	tr := l.b.NewReg("swtrunc")
+	l.b.Emit(&ir.Builtin{Name: "trunc", Dst: tr, Args: []ir.Value{tag}})
+	nonInt := l.b.NewReg("swfrac")
+	l.b.Emit(&ir.Cmp{Cond: ir.Ne, Dst: nonInt, A: tag, B: tr})
+	bad := l.b.NewReg("swbad2")
+	l.emitBin(ir.BitOr, bad, bad0, nonInt)
 	l.b.SetTerm(&ir.Br{Cond: ir.NonZero, A: bad, Then: outB, Else: inB})
 
 	// Out of range: run the default body (if any), then skip.
@@ -1896,12 +2075,39 @@ func (l *lowerer) emitBin(op ir.BinOp, dst *ir.Reg, a, b ir.Value) {
 	l.b.Emit(&ir.Bin{Op: op, Dst: dst, A: a, B: b})
 }
 
+// stringExpr folds a compile-time string literal concatenation.
+func stringExpr(e ast.Expr) (string, bool) {
+	switch x := e.(type) {
+	case *ast.StringLit:
+		return x.Value, true
+	case *ast.ParenExpr:
+		return stringExpr(x.X)
+	case *ast.BinaryExpr:
+		if x.Op == token.Plus {
+			a, ok1 := stringExpr(x.X)
+			b, ok2 := stringExpr(x.Y)
+			if ok1 && ok2 {
+				return a + b, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (l *lowerer) lowerShortCircuit(e *ast.BinaryExpr, isAnd bool) ir.Value {
-	// When both operands are free of side effects, IC10's min/max directly
-	// implement logical AND/OR and avoid branches.
+	// IC10's min/max implement logical AND/OR only for 0/1 operands. Normalise
+	// arbitrary numeric truthiness to 0/1 first; comparisons and other boolean
+	// constructs are already normalised, so the common case gains no line.
+	boolVal := func(x ast.Expr) ir.Value {
+		v := l.lowerExpr(x)
+		if l.boolValued(x) {
+			return v
+		}
+		return l.asBool(v)
+	}
 	if l.isPure(e.X) && l.isPure(e.Y) {
-		a := l.lowerExpr(e.X)
-		b := l.lowerExpr(e.Y)
+		a := boolVal(e.X)
+		b := boolVal(e.Y)
 		op := ir.Min
 		if !isAnd {
 			op = ir.Max
@@ -1911,7 +2117,7 @@ func (l *lowerer) lowerShortCircuit(e *ast.BinaryExpr, isAnd bool) ir.Value {
 		return r
 	}
 
-	a := l.lowerExpr(e.X)
+	a := boolVal(e.X)
 	res := l.b.NewReg("logic")
 	endB := l.newBlock()
 	contB := l.newBlock()
@@ -1923,15 +2129,53 @@ func (l *lowerer) lowerShortCircuit(e *ast.BinaryExpr, isAnd bool) ir.Value {
 		l.b.SetTerm(&ir.Br{Cond: ir.Zero, A: a, Then: contB, Else: endB})
 	}
 	l.b.SetBlock(contB)
-	b := l.lowerExpr(e.Y)
-	op := ir.Min
-	if !isAnd {
-		op = ir.Max
-	}
-	l.b.Emit(&ir.Bin{Op: op, Dst: res, A: a, B: b})
+	b := boolVal(e.Y)
+	l.b.Emit(&ir.Assign{Dst: res, Src: b})
 	l.b.SetTerm(&ir.Jmp{Target: endB})
 	l.b.SetBlock(endB)
 	return res
+}
+
+// boolValued reports whether an expression already evaluates to 0 or 1. The
+// short-circuit lowering relies on this to avoid extra normalisation lines for
+// the usual comparison/boolean expressions.
+func (l *lowerer) boolValued(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.BoolLit:
+		return true
+	case *ast.ParenExpr:
+		return l.boolValued(x.X)
+	case *ast.UnaryExpr:
+		return x.Op == token.Not
+	case *ast.BinaryExpr:
+		switch x.Op {
+		case token.Eq, token.Ne, token.Lt, token.Le, token.Gt, token.Ge, token.And, token.Or:
+			return true
+		}
+	case *ast.CallExpr:
+		if id, ok := x.Fun.(*ast.Ident); ok {
+			switch id.Name {
+			case "isSet", "isUnset", "isNaN", "isNotNaN",
+				"approx", "approxZero", "notApprox", "notApproxZero",
+				"isLoadValid", "isStoreValid":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// asBool converts a value to IC10's 0/1 truth value. Numeric constants fold.
+func (l *lowerer) asBool(v ir.Value) ir.Value {
+	if c, ok := v.(*ir.Const); ok && c.Special == "" && c.Raw == "" {
+		if c.V != 0 {
+			return &ir.Const{V: 1}
+		}
+		return &ir.Const{V: 0}
+	}
+	r := l.b.NewReg("bool")
+	l.b.Emit(&ir.Cmp{Cond: ir.Ne, Dst: r, A: v, B: &ir.Const{V: 0}})
+	return r
 }
 
 func (l *lowerer) lowerTernary(e *ast.TernaryExpr) ir.Value {
@@ -1957,7 +2201,7 @@ func (l *lowerer) lowerTernary(e *ast.TernaryExpr) ir.Value {
 func (l *lowerer) lowerDeviceRead(e *ast.SelectorExpr) ir.Value {
 	// Bus slot: `Bus.slot` is a named network channel.
 	if id, ok := e.X.(*ast.Ident); ok {
-		if bi, isBus := l.info.Buses[id.Name]; isBus {
+		if bi, isBus := l.busLookup(id.Name); isBus {
 			ch, isSlot := bi.Slots[e.Sel.Name]
 			if !isSlot {
 				l.diags.Errorf(e.Sel.Pos(), "bus %q has no slot %q", id.Name, e.Sel.Name)
@@ -2100,12 +2344,12 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 			l.diags.Errorf(call.Pos(), "hash expects one string argument")
 			return &ir.Const{V: 0}
 		}
-		s, ok := call.Args[0].(*ast.StringLit)
+		s, ok := stringExpr(call.Args[0])
 		if !ok {
 			l.diags.Errorf(call.Args[0].Pos(), "hash expects a string literal")
 			return &ir.Const{V: 0}
 		}
-		return &ir.Const{V: float64(int32(builtin.Hash(s.Value)))}
+		return &ir.Const{V: float64(int32(builtin.Hash(s)))}
 	}
 
 	// reserveRegs(lo, hi) marks physical registers the program will access
@@ -2137,12 +2381,12 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 			l.diags.Errorf(call.Pos(), "str expects one string argument")
 			return &ir.Const{V: 0}
 		}
-		s, ok := call.Args[0].(*ast.StringLit)
+		s, ok := stringExpr(call.Args[0])
 		if !ok {
 			l.diags.Errorf(call.Args[0].Pos(), "str expects a string literal")
 			return &ir.Const{V: 0}
 		}
-		return &ir.Const{Raw: "STR(" + strconv.Quote(s.Value) + ")"}
+		return &ir.Const{Raw: "STR(" + strconv.Quote(s) + ")"}
 	}
 
 	// raw("...") emits its argument verbatim as an IC10 operand. It is the
@@ -2153,12 +2397,12 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 			l.diags.Errorf(call.Pos(), "raw expects one string argument")
 			return &ir.Const{V: 0}
 		}
-		s, ok := call.Args[0].(*ast.StringLit)
+		s, ok := stringExpr(call.Args[0])
 		if !ok {
 			l.diags.Errorf(call.Args[0].Pos(), "raw expects a string literal")
 			return &ir.Const{V: 0}
 		}
-		return &ir.Const{Raw: s.Value}
+		return &ir.Const{Raw: s}
 	}
 
 	// isLoadValid / isStoreValid are condition-only builtins.
@@ -2352,6 +2596,15 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 	}
 
 	// jump(expr) performs a computed jump (IC10 "j r0").
+	if id.Name == "jumpRel" {
+		if len(call.Args) != 1 {
+			l.diags.Errorf(call.Pos(), "jumpRel expects one argument")
+			return &ir.Const{V: 0}
+		}
+		v := l.lowerExpr(call.Args[0])
+		l.b.SetTerm(&ir.JmpDyn{Target: v, Relative: true})
+		return &ir.Const{V: 0}
+	}
 	if id.Name == "jump" {
 		if len(call.Args) != 1 {
 			l.diags.Errorf(call.Pos(), "jump expects one argument")
@@ -2364,6 +2617,14 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 		if ident, ok := call.Args[0].(*ast.Ident); ok && ident.Name == "ra" {
 			l.b.SetTerm(&ir.JmpRA{})
 			return &ir.Const{V: 0}
+		}
+		// A bare label name is a known CFG edge; keep it as a normal jump so the
+		// block is not treated as unreachable.
+		if ident, ok := call.Args[0].(*ast.Ident); ok && l.labelNames[ident.Name] {
+			if _, shadowed := l.lookup(ident.Name); !shadowed {
+				l.b.SetTerm(&ir.Jmp{Target: l.useLabel(ident.Name, ident.Pos())})
+				return &ir.Const{V: 0}
+			}
 		}
 		v := l.lowerExpr(call.Args[0])
 		l.b.SetTerm(&ir.JmpDyn{Target: v})
@@ -2381,12 +2642,15 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 		// used as an operand without a copy. It must be reserved so the
 		// allocator does not place another value there.
 		if c, ok := ptr.(*ir.Const); ok && c.Raw == "" && c.Special == "" {
-			if n := int(c.V); n >= 0 && n < 16 {
-				if !l.b.Fn().ReservedRegs[n] {
-					l.diags.Errorf(call.Pos(), "ireg(%d) needs reserveRegs to cover r%d", n, n)
-				}
-				return &ir.Const{Raw: "r" + strconv.Itoa(n)}
+			n := int(c.V)
+			if c.V != float64(n) || n < 0 || n >= 16 {
+				l.diags.Errorf(call.Pos(), "ireg index must be an integer in [0..15]")
+				return &ir.Const{V: 0}
 			}
+			if !l.b.Fn().ReservedRegs[n] {
+				l.diags.Errorf(call.Pos(), "ireg(%d) needs reserveRegs to cover r%d", n, n)
+			}
+			return &ir.Const{Raw: "r" + strconv.Itoa(n)}
 		}
 		dst := l.b.NewReg("ireg")
 		l.b.Emit(&ir.LoadIndirect{Dst: dst, Ptr: ptr})
@@ -2399,7 +2663,12 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 		}
 		ptr := l.lowerExpr(call.Args[0])
 		if c, ok := ptr.(*ir.Const); ok && c.Raw == "" && c.Special == "" {
-			if n := int(c.V); n >= 0 && n < 16 && !l.b.Fn().ReservedRegs[n] {
+			n := int(c.V)
+			if c.V != float64(n) || n < 0 || n >= 16 {
+				l.diags.Errorf(call.Pos(), "setIreg index must be an integer in [0..15]")
+				return &ir.Const{V: 0}
+			}
+			if !l.b.Fn().ReservedRegs[n] {
 				l.diags.Errorf(call.Pos(), "setIreg(%d, ...) needs reserveRegs to cover r%d", n, n)
 			}
 		}
@@ -2820,7 +3089,7 @@ func (l *lowerer) inlineInto(id *ast.Ident, fi *sema.FuncInfo, args []ast.Expr, 
 	case len(fi.Decl.Results) > 0:
 		l.diags.Errorf(id.Pos(), "function %q returns several values; assign them to names", id.Name)
 		return &ir.Const{V: 0}, nil
-	case needResult && fi.Decl.Result == "":
+	case needResult && resultType(fi) == "":
 		l.diags.Errorf(id.Pos(), "function %q does not return a value", id.Name)
 		return &ir.Const{V: 0}, nil
 	}
@@ -2851,11 +3120,18 @@ func (l *lowerer) inlineInto(id *ast.Ident, fi *sema.FuncInfo, args []ast.Expr, 
 		for range fi.Decl.Results {
 			ctx.results = append(ctx.results, l.b.NewReg(id.Name+"$ret"))
 		}
-	case fi.Decl.Result != "":
+	case resultType(fi) != "":
 		ctx.result = l.b.NewReg(id.Name + "$ret")
 	}
 	l.inline = append(l.inline, ctx)
 	l.stack = append(l.stack, id.Name)
+
+	// A callee is resolved in the globals plus its own parameters/locals only;
+	// caller locals and caller loop contexts must not leak into an inlined body.
+	savedScopes, savedDev, savedData, savedLoops := l.scopes, l.devScopes, l.dataScopes, l.loops
+	globals := l.scopes[:1]
+	l.scopes = append([]map[string]ir.Value(nil), globals...)
+	l.devScopes, l.dataScopes, l.loops = nil, nil, nil
 
 	scope := map[string]ir.Value{}
 	for i, p := range fi.Decl.Params {
@@ -2885,6 +3161,7 @@ func (l *lowerer) inlineInto(id *ast.Ident, fi *sema.FuncInfo, args []ast.Expr, 
 	l.scopes = l.scopes[:len(l.scopes)-1]
 	l.stack = l.stack[:len(l.stack)-1]
 	l.inline = l.inline[:len(l.inline)-1]
+	l.scopes, l.devScopes, l.dataScopes, l.loops = savedScopes, savedDev, savedData, savedLoops
 	l.b.SetBlock(end)
 
 	if ctx.result != nil {
@@ -2923,7 +3200,7 @@ func (l *lowerer) outlineCall(id *ast.Ident, fi *sema.FuncInfo, args []ast.Expr,
 		l.diags.Errorf(id.Pos(), "%s expects %d arguments, got %d", id.Name, len(fi.Decl.Params), len(args))
 		return &ir.Const{V: 0}
 	}
-	if needResult && fi.Decl.Result == "" {
+	if needResult && resultType(fi) == "" {
 		l.diags.Errorf(id.Pos(), "function %q does not return a value", id.Name)
 		return &ir.Const{V: 0}
 	}
@@ -2934,7 +3211,7 @@ func (l *lowerer) outlineCall(id *ast.Ident, fi *sema.FuncInfo, args []ast.Expr,
 		for _, p := range fi.Decl.Params {
 			of.params = append(of.params, l.b.NewReg(id.Name+"$"+p.Name.Name))
 		}
-		if fi.Decl.Result != "" {
+		if resultType(fi) != "" {
 			of.result = l.b.NewReg(id.Name + "$ret")
 		}
 		l.outlined[id.Name] = of
@@ -3033,6 +3310,9 @@ func (l *lowerer) lowerOutlined(name string) {
 	of.epilogue.Func = name
 	l.b.SetBlock(of.entry)
 
+	savedScopes, savedDev, savedData, savedLoops := l.scopes, l.devScopes, l.dataScopes, l.loops
+	l.scopes = append([]map[string]ir.Value(nil), l.scopes[:1]...)
+	l.devScopes, l.dataScopes, l.loops = nil, nil, nil
 	scope := map[string]ir.Value{}
 	for i, p := range of.fi.Decl.Params {
 		scope[p.Name.Name] = of.params[i]
@@ -3054,7 +3334,7 @@ func (l *lowerer) lowerOutlined(name string) {
 
 	l.stack = l.stack[:len(l.stack)-1]
 	l.inline = l.inline[:len(l.inline)-1]
-	l.scopes = l.scopes[:len(l.scopes)-1]
+	l.scopes, l.devScopes, l.dataScopes, l.loops = savedScopes, savedDev, savedData, savedLoops
 	l.b.SetBlock(of.epilogue)
 	l.b.SetTerm(&ir.JmpRA{})
 }
@@ -3165,6 +3445,9 @@ func (l *lowerer) deviceName(e ast.Expr) (string, bool) {
 	if id, ok := e.(*ast.Ident); ok {
 		if dev, ok := l.lookupDev(id.Name); ok {
 			return dev, true
+		}
+		if _, shadowed := l.lookup(id.Name); shadowed {
+			return "", false
 		}
 		if dev, ok := l.devices[id.Name]; ok {
 			return dev, true
@@ -3374,11 +3657,11 @@ func (l *lowerer) dataTable(e ast.Expr) (*sema.DataTable, bool) {
 	if !ok {
 		return nil, false
 	}
-	if t, ok := l.lookupData(id.Name); ok {
-		return t, true
-	}
 	if _, bound := l.lookup(id.Name); bound {
 		return nil, false
+	}
+	if t, ok := l.lookupData(id.Name); ok {
+		return t, true
 	}
 	t, ok := l.info.DataIndex[id.Name]
 	return t, ok
@@ -3386,6 +3669,15 @@ func (l *lowerer) dataTable(e ast.Expr) (*sema.DataTable, bool) {
 
 func channelDev(dev string, conn float64) string {
 	return dev + ":" + strconv.FormatInt(int64(conn), 10)
+}
+
+// busLookup resolves a bus name unless a local variable shadows it.
+func (l *lowerer) busLookup(name string) (*sema.BusInfo, bool) {
+	if _, shadowed := l.lookup(name); shadowed {
+		return nil, false
+	}
+	bi, ok := l.info.Buses[name]
+	return bi, ok
 }
 
 // busDefault returns the device operand of the chip's default access point for
@@ -3417,7 +3709,7 @@ func (l *lowerer) busSlotAccess(e ast.Expr) (bus, slot, dev string, ch int, ok b
 	if !isID {
 		return "", "", "", 0, false
 	}
-	bi, isBus := l.info.Buses[id.Name]
+	bi, isBus := l.busLookup(id.Name)
 	if !isBus {
 		return "", "", "", 0, false
 	}

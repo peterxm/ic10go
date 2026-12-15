@@ -169,6 +169,15 @@ func (m *Machine) logicNameByID(id int) string {
 	return fmt.Sprintf("logic#%d", id)
 }
 
+// DeviceMap returns the device table visible to this machine: the shared world
+// table in a multi-chip run, or the machine's own ports for a standalone chip.
+func (m *Machine) DeviceMap() map[string]*Device {
+	if m.world != nil {
+		return m.world.Devices
+	}
+	return m.Devices
+}
+
 // Device returns the device with the given port name, creating it if needed.
 func (m *Machine) Device(name string) *Device {
 	// In a World, chips share devices (so channels on the same connection are
@@ -215,29 +224,34 @@ func (m *Machine) Device(name string) *Device {
 // (drN), a device-id register (rN/rrN), a numeric id, or — for the VM's
 // leniency — a named device. Resolving id registers here keeps `l r?`/`s r?`
 // consistent with `ld`/`sd` (IC10's DEVICE is `d?|r?|id`).
-func (m *Machine) dev(s string) *Device {
+func (m *Machine) dev(s string) (*Device, error) {
 	if s == "db" || (len(s) == 2 && s[0] == 'd' && s[1] >= '0' && s[1] <= '5') {
-		return m.Device(s)
+		return m.Device(s), nil
 	}
 	if len(s) >= 3 && s[0] == 'd' && s[1] == 'r' {
-		return m.Device(m.devName(s))
+		return m.Device(m.devName(s)), nil
 	}
 	if _, err := m.num(s); err == nil {
-		d, _ := m.deviceByID(mustNum(m, s))
-		return d
+		return m.deviceByID(mustNum(m, s))
 	}
-	return m.Device(s)
+	return m.Device(s), nil
 }
 
 // deviceArg resolves a get/put device operand: a port (d0..d5/db) or device
 // register (drN) selects the port, otherwise the operand is a device id.
 func (m *Machine) deviceArg(s string) (*Device, error) {
 	if s == "db" || (len(s) == 2 && s[0] == 'd' && s[1] >= '0' && s[1] <= '5') {
-		d := m.dev(s)
+		d, err := m.dev(s)
+		if err != nil {
+			return nil, err
+		}
 		return d, m.checkDevice(d)
 	}
 	if len(s) >= 3 && s[0] == 'd' && s[1] == 'r' {
-		d := m.dev(s)
+		d, err := m.dev(s)
+		if err != nil {
+			return nil, err
+		}
 		return d, m.checkDevice(d)
 	}
 	return m.deviceByID(mustNum(m, s))
@@ -935,7 +949,10 @@ func (m *Machine) execOp(ins *Instr) error {
 		return m.cmpZeroOp(ins.Op, a[0], a[1])
 	case "l":
 		dst, _ := m.reg(a[0])
-		d := m.dev(a[1])
+		d, err := m.dev(a[1])
+		if err != nil {
+			return err
+		}
 		if err := m.checkDevice(d); err != nil {
 			return err
 		}
@@ -985,7 +1002,10 @@ func (m *Machine) execOp(ins *Instr) error {
 		return nil
 	case "lr":
 		dst, _ := m.reg(a[0])
-		d := m.dev(a[1])
+		d, err := m.dev(a[1])
+		if err != nil {
+			return err
+		}
 		if err := m.checkDevice(d); err != nil {
 			return err
 		}
@@ -993,7 +1013,10 @@ func (m *Machine) execOp(ins *Instr) error {
 		m.Regs[dst] = d.Reagents[key]
 		return nil
 	case "s":
-		d := m.dev(a[0])
+		d, err := m.dev(a[0])
+		if err != nil {
+			return err
+		}
 		if err := m.checkDevice(d); err != nil {
 			return err
 		}
@@ -1009,7 +1032,10 @@ func (m *Machine) execOp(ins *Instr) error {
 		// The device operand is a port, a port register (drN), or a device id
 		// register/value — the same forms `l`/`s` accept (IC10 `ls r? rN i slt`
 		// reads a slot by ReferenceId).
-		d := m.dev(a[1])
+		d, err := m.dev(a[1])
+		if err != nil {
+			return err
+		}
 		if err := m.checkDevice(d); err != nil {
 			return err
 		}
@@ -1024,7 +1050,10 @@ func (m *Machine) execOp(ins *Instr) error {
 		m.Regs[dst] = m.GetSlot(d.Name, int(slot), a[3])
 		return nil
 	case "ss":
-		d := m.dev(a[0])
+		d, err := m.dev(a[0])
+		if err != nil {
+			return err
+		}
 		if err := m.checkDevice(d); err != nil {
 			return err
 		}
@@ -1049,12 +1078,18 @@ func (m *Machine) execOp(ins *Instr) error {
 		if sp < 0 {
 			return fmt.Errorf("%w: sp=%d", ErrStackUnderflow, sp)
 		}
+		if sp >= stackSize {
+			return fmt.Errorf("%w: sp=%d", ErrStackOverflow, sp)
+		}
 		m.Regs[regSP] = float64(sp)
 		return m.setDst(a[0], m.Stack[sp])
 	case "peek":
 		sp := int(m.Regs[regSP]) - 1
 		if sp < 0 {
 			return fmt.Errorf("%w: sp=%d", ErrStackUnderflow, sp)
+		}
+		if sp >= stackSize {
+			return fmt.Errorf("%w: sp=%d", ErrStackOverflow, sp)
 		}
 		return m.setDst(a[0], m.Stack[sp])
 	case "poke":
@@ -1066,7 +1101,11 @@ func (m *Machine) execOp(ins *Instr) error {
 		return nil
 	case "sdse":
 		dst, _ := m.reg(a[0])
-		if m.dev(a[1]).Set {
+		d, err := m.dev(a[1])
+		if err != nil {
+			return err
+		}
+		if d.Set {
 			m.Regs[dst] = 1
 		} else {
 			m.Regs[dst] = 0
@@ -1074,7 +1113,11 @@ func (m *Machine) execOp(ins *Instr) error {
 		return nil
 	case "sdns":
 		dst, _ := m.reg(a[0])
-		if !m.dev(a[1]).Set {
+		d, err := m.dev(a[1])
+		if err != nil {
+			return err
+		}
+		if !d.Set {
 			m.Regs[dst] = 1
 		} else {
 			m.Regs[dst] = 0
@@ -1165,7 +1208,7 @@ func (m *Machine) execOp(ins *Instr) error {
 }
 
 func (m *Machine) deviceByID(id float64) (*Device, error) {
-	for _, d := range m.order {
+	for _, d := range m.allDevices() {
 		if v, ok := d.Values["ReferenceId"]; ok && v == id {
 			return d, nil
 		}
@@ -1316,13 +1359,13 @@ func (m *Machine) cmpOp(op string, a []string) error {
 		r = math.Abs(x-y) <= math.Max(tol*math.Max(math.Abs(x), math.Abs(y)), eps*8)
 	case "sna":
 		tol := mustNum(m, a[3])
-		r = math.Abs(x-y) > math.Max(tol*math.Max(math.Abs(x), math.Abs(y)), eps*8)
+		r = !(math.Abs(x-y) <= math.Max(tol*math.Max(math.Abs(x), math.Abs(y)), eps*8))
 	case "sapz":
 		tol := mustNum(m, a[2])
 		r = math.Abs(x) <= math.Max(tol*math.Abs(x), eps*8)
 	case "snaz":
 		tol := mustNum(m, a[2])
-		r = math.Abs(x) > math.Max(tol*math.Abs(x), eps*8)
+		r = !(math.Abs(x) <= math.Max(tol*math.Abs(x), eps*8))
 	}
 	return m.setDst(a[0], boolNum(r))
 }
@@ -1409,13 +1452,20 @@ func (m *Machine) execBranch(ins *Instr, next *int) error {
 		}
 		targetArg = args[2]
 	case cond == "dns" || cond == "dse":
-		take = !m.dev(args[0]).Set
+		dev, err := m.dev(args[0])
+		if err != nil {
+			return err
+		}
+		take = !dev.Set
 		if cond == "dse" {
 			take = !take
 		}
 		targetArg = args[1]
 	case cond == "dnvl" || cond == "dnvs":
-		dev := m.dev(args[0])
+		dev, err := m.dev(args[0])
+		if err != nil {
+			return err
+		}
 		if cond == "dnvl" {
 			_, ok := dev.Values[args[1]]
 			take = !ok
@@ -1482,11 +1532,35 @@ func branchTake(cond string, x, y float64) bool {
 // Batched device access
 // ---------------------------------------------------------------------------
 
+func (m *Machine) allDevices() []*Device {
+	if m.world == nil {
+		return m.order
+	}
+	out := make([]*Device, 0, len(m.world.order)+len(m.order)+len(m.localDevices))
+	seen := map[*Device]bool{}
+	add := func(d *Device) {
+		if d != nil && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	for _, d := range m.world.order {
+		add(d)
+	}
+	for _, d := range m.order {
+		add(d)
+	}
+	for _, d := range m.localDevices {
+		add(d)
+	}
+	return out
+}
+
 func (m *Machine) matching(hash, nameHash float64) []*Device {
 	h := hashBits(hash)
 	n := hashBits(nameHash)
 	var out []*Device
-	for _, d := range m.order {
+	for _, d := range m.allDevices() {
 		if d.Hash != 0 && h == d.Hash && (nameHash == 0 || n == d.NameHash) {
 			out = append(out, d)
 		}

@@ -104,6 +104,7 @@ func forEachCall(body *ast.BlockStmt, visit func(*ast.CallExpr)) {
 		case *ast.IncDecStmt:
 			expr(v.X)
 		case *ast.IfStmt:
+			stmt(v.Init)
 			expr(v.Cond)
 			stmt(v.Then)
 			stmt(v.Else)
@@ -133,6 +134,9 @@ func forEachCall(body *ast.BlockStmt, visit func(*ast.CallExpr)) {
 		case *ast.ReturnStmt:
 			if v.Result != nil {
 				expr(v.Result)
+			}
+			for _, r := range v.Results {
+				expr(r)
 			}
 		case *ast.DeclStmt:
 			switch d := v.Decl.(type) {

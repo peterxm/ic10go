@@ -425,7 +425,10 @@ func cmdBuild(args []string) int {
 	}
 
 	if dataOnly {
-		compiled, _, cerr := ic10.CompileResult(files[0], data, opts)
+		compiled, cdiags, cerr := ic10.CompileResult(files[0], data, opts)
+		if rc := report(source.NewFile(files[0], data), cdiags); rc != 0 {
+			return rc
+		}
 		if cerr != nil {
 			fmt.Fprintln(os.Stderr, "ic10c:", cerr)
 			return 1
@@ -481,7 +484,8 @@ func cmdBuild(args []string) int {
 	// The score grades both hard limits (lines and worst per-tick instructions).
 	// It goes to stderr so that stdout stays the program itself; print it when
 	// asked, or whenever it is notable (a C or D grade).
-	score := ic10.ScoreFor(compiled.Code, lim.lines)
+	effectiveLines := ic10.LimitsFor(opts).Lines
+	score := ic10.ScoreFor(compiled.Code, effectiveLines)
 	if scoreOut || score.Grade == "C" || score.Grade == "D" {
 		fmt.Fprintln(os.Stderr, score.String())
 	}
@@ -505,7 +509,7 @@ func cmdBuild(args []string) int {
 			if ch.Name != chipName {
 				continue
 			}
-			sc := ic10.ScoreFor(ch.Code, lim.lines)
+			sc := ic10.ScoreFor(ch.Code, effectiveLines)
 			if scoreOut || sc.Grade == "C" || sc.Grade == "D" {
 				fmt.Fprintln(os.Stderr, sc.String())
 			}
@@ -768,6 +772,18 @@ func cmdRun(args []string) int {
 	for _, ch := range chips {
 		m := w.AddChip()
 		applyRunOpts(m, seed, strict)
+		// Run the chip's one-time loader chunks (data segment / extracted setup)
+		// before installing the runtime, just like the single-chip path.
+		for _, chunk := range ch.Loaders {
+			if err := m.Load(chunk); err != nil {
+				fmt.Fprintf(os.Stderr, "ic10c: chip %s loader: %v\n", ch.Name, err)
+				return 1
+			}
+			if err := m.Run(strings.Count(chunk, "\n") + 1); err != nil && err != vm.ErrStepLimit {
+				fmt.Fprintf(os.Stderr, "ic10c: chip %s loader: %v\n", ch.Name, err)
+				return 1
+			}
+		}
 		if err := m.Load(ch.Code); err != nil {
 			fmt.Fprintf(os.Stderr, "ic10c: chip %s: %v\n", ch.Name, err)
 			return 1
@@ -854,7 +870,7 @@ func reportRun(jsonOut, dump bool, machines []*vm.Machine, names []string) {
 		}
 	}
 	if len(machines) > 0 {
-		printDeviceMap(machines[0].Devices)
+		printDeviceMap(machines[0].DeviceMap())
 	}
 }
 
@@ -923,7 +939,7 @@ func printRunJSON(machines []*vm.Machine, names []string) {
 	}
 	out.Devices = map[string]any{}
 	if len(machines) > 0 {
-		for name, d := range machines[0].Devices {
+		for name, d := range machines[0].DeviceMap() {
 			dev := map[string]any{}
 			vals := map[string]any{}
 			for logic, v := range d.Values {
@@ -1153,6 +1169,10 @@ func joinInts(xs []int) string {
 // cmdTick reports the worst-case number of IC10 instructions executed between
 // two tick boundaries (yield/sleep) — the game runs at most 128 per tick.
 func cmdTick(args []string) int {
+	args, lim, okLim := splitLimitArgs(args)
+	if !okLim {
+		return 2
+	}
 	args, libDirs := splitLibArgs(args)
 	limit := tick.DefaultLimit
 	asJSON := false
@@ -1226,7 +1246,8 @@ func cmdTick(args []string) int {
 		fmt.Fprintln(os.Stderr, cli.UsageLine(lang, "tick"))
 		return 2
 	}
-	opts := ic10.Options{DataLayout: dataLayout, Unsafe: unsafe, AutoTable: autoTable, Imports: true, LibDirs: libDirs}
+	opts := ic10.Options{DataLayout: dataLayout, Unsafe: unsafe, AutoTable: autoTable,
+		MaxLines: lim.lines, MaxBytes: lim.bytes, MaxLineLen: lim.line, Imports: true, LibDirs: libDirs}
 	type unit struct {
 		chip    string
 		code    string
@@ -1623,7 +1644,10 @@ func cmdSize(args []string) int {
 		fmt.Fprintln(os.Stderr, "ic10c:", err)
 		return 1
 	}
-	rep, err := ic10.Size(files[0], data, opts)
+	rep, diags, err := ic10.SizeWithDiagnostics(files[0], data, opts)
+	if rc := report(source.NewFile(files[0], data), diags); rc != 0 {
+		return rc
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ic10c:", err)
 		return 1
@@ -1996,10 +2020,23 @@ func ic10Hint(path string) {
 // report prints diagnostics and returns a process exit code.
 func report(file *source.File, diags *diag.Bag) int {
 	diags.Sort()
+	loaded := map[string]*source.File{}
 	for _, d := range diags.Diags {
 		fmt.Fprintln(os.Stderr, d)
 		if d.Pos.IsValid() {
-			line := file.LineText(d.Pos.Line)
+			f := file
+			if d.Pos.File != "" && (file == nil || d.Pos.File != file.Name) {
+				if lf, ok := loaded[d.Pos.File]; ok {
+					f = lf
+				} else if src, err := os.ReadFile(d.Pos.File); err == nil {
+					f = source.NewFile(d.Pos.File, src)
+					loaded[d.Pos.File] = f
+				}
+			}
+			line := ""
+			if f != nil {
+				line = f.LineText(d.Pos.Line)
+			}
 			if line != "" {
 				fmt.Fprintln(os.Stderr, "  "+line)
 				col := d.Pos.Col

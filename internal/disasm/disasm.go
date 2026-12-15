@@ -86,14 +86,33 @@ func branchTarget(in *instr, labels map[string]int) (int, bool) {
 		if len(in.args) == 1 {
 			return resolve(in.args[0], labels)
 		}
+	case "jr":
+		if len(in.args) == 1 {
+			return resolveRelative(in, in.args[0], labels)
+		}
 	}
 	cond, relative, _, ok := ic10asm.BranchInfo(in.op)
-	if !ok || relative {
+	if !ok {
 		return 0, false
 	}
 	idx := ic10asm.TargetIndex(cond)
-	if len(in.args) > idx {
-		return resolve(in.args[idx], labels)
+	if idx >= len(in.args) {
+		return 0, false
+	}
+	if relative {
+		return resolveRelative(in, in.args[idx], labels)
+	}
+	return resolve(in.args[idx], labels)
+}
+
+// resolveRelative resolves a relative branch target (offset from this line, or
+// a label name) to an absolute 0-based line.
+func resolveRelative(in *instr, arg string, labels map[string]int) (int, bool) {
+	if line, ok := labels[arg]; ok {
+		return line, true
+	}
+	if n, err := strconv.Atoi(arg); err == nil {
+		return in.line + n, true
 	}
 	return 0, false
 }

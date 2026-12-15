@@ -7,7 +7,6 @@ import (
 	"ic10go/internal/codegen"
 	"ic10go/internal/diag"
 	"ic10go/internal/ir"
-	"ic10go/internal/lower"
 	"ic10go/internal/opt"
 	"ic10go/internal/regalloc"
 	"ic10go/internal/sema"
@@ -65,114 +64,86 @@ func StackWarning(r StackReport) string {
 }
 
 // Size compiles the source and returns a per-function line breakdown. It uses
-// the same inlined/outlined selection as Compile.
+// the same candidate selection as Compile (including pragmas, dispatch-tree,
+// pop-bank/LICM/global-propagation variants and --fast scoring).
 func Size(name string, src []byte, opts Options) (*SizeReport, error) {
+	rep, _, err := SizeWithDiagnostics(name, src, opts)
+	return rep, err
+}
+
+// SizeWithDiagnostics is Size plus the compilation diagnostics, so CLI tools
+// can render parse/semantic errors with carets.
+func SizeWithDiagnostics(name string, src []byte, opts Options) (*SizeReport, *diag.Bag, error) {
 	opts = stackEnv(opts)
 	opts = applyFileStackPragmas(src, opts)
+	if !opts.Fast {
+		opts.forceTree = dispatchTreePragma(src)
+	}
 	info, diags, private := parseAndCheck(name, src, opts)
 	if info == nil || diags.HasErrors() {
-		return nil, fmt.Errorf("compile failed")
+		return nil, diags, fmt.Errorf("compile failed")
 	}
 	opts.PrivateStack = private
-
-	noCheck, noOutline, noOpt := envSwitches()
-	plan := lower.PlanOutlines(info, noOutline)
-	bestTotal := -1
-	var best *SizeReport
-	sawSpill := false
-	try := func(outline map[string]bool, inlineConstArgs, noFold, noMem2Reg, forceNoOpt bool) {
-		o := opts
-		o.NoFoldDataReads = noFold
-		o.NoMem2Reg = noMem2Reg
-		// Isolate per-variant diagnostics: a discarded variant that hits an
-		// internal error must not hide the variants that work.
-		cand := &diag.Bag{}
-		fn := lowerAndOptimize(info, o, outline, inlineConstArgs, noCheck, noOpt || forceNoOpt, cand)
-		if fn == nil || cand.HasErrors() {
-			return
+	cbag := &diag.Bag{}
+	res, err := compileInfo(info, opts, cbag)
+	mergeDiags(diags, cbag)
+	if err != nil {
+		return nil, diags, err
+	}
+	if res.plan == nil || res.Code == "" {
+		return nil, diags, fmt.Errorf("compile failed")
+	}
+	fn, o, err := materializePlan(info, opts, res.plan)
+	if err != nil {
+		return nil, diags, err
+	}
+	reserved := info.DataSize
+	if fixedDataBase(o) > 0 {
+		reserved = 0
+	}
+	spillMode := regalloc.SpillDB
+	if o.SpillStack {
+		if fn.ReservedRegs[NumRegs-1] {
+			return nil, diags, fmt.Errorf("--spill stack uses r15 as its scratch register; reserveRegs must not include r15")
 		}
-		reserved := info.DataSize
-		if fixedDataBase(o) > 0 {
-			reserved = 0
-		}
-		spillMode := regalloc.SpillDB
-		if o.SpillStack {
-			spillMode = regalloc.SpillStack
-		}
-		colors, spillCount, err := regalloc.AllocateReservedSpillsMode(fn, NumRegs, reserved, spillMode)
-		if err != nil {
-			return
-		}
-		if o.MergeRenamedTails {
-			if opt.MergeTailsRenamed(fn, colors) {
-				fn.BuildCFG()
-			}
-		} else if opt.MergeTailsColored(fn, colors) {
+		spillMode = regalloc.SpillStack
+	}
+	colors, spillCount, err := regalloc.AllocateReservedSpillsMode(fn, NumRegs, reserved, spillMode)
+	if err != nil {
+		return nil, diags, err
+	}
+	if o.MergeRenamedTails {
+		if opt.MergeTailsRenamed(fn, colors) {
 			fn.BuildCFG()
 		}
-		_, rep, _ := codegen.GenerateReportWithOptions(fn, colors, codegen.Options{SpillDB: !o.SpillStack, Limits: o.editorLimits()})
-		if rep == nil {
-			if !forceNoOpt {
-				sawSpill = true
-			}
-			return
+	} else if opt.MergeTailsColored(fn, colors) {
+		fn.BuildCFG()
+	}
+	_, rep, err := codegen.GenerateReportWithOptions(fn, colors, codegen.Options{
+		RelJump:    o.RelJump,
+		SpillDB:    !o.SpillStack,
+		Limits:     o.editorLimits(),
+		LegacyByID: o.LegacyByID,
+		NaNSafe:    o.NaNSafe,
+	})
+	if err != nil {
+		return nil, diags, err
+	}
+	report := &SizeReport{
+		Total:    rep.Total,
+		Limit:    o.editorLimits().Lines,
+		ByFunc:   rep.ByFunc,
+		PeakLive: maxPressure(fn),
+		Spills:   spillCount,
+		Stack:    stackReport(fn, info, spillCount, o),
+	}
+	if res.plan.outline != nil {
+		for n := range res.plan.outline {
+			report.Outlined = append(report.Outlined, n)
 		}
-		if !forceNoOpt && (spillCount > 0 && rep.Total+fallbackMargin > o.editorLimits().Lines || rep.Total > o.editorLimits().Lines) {
-			sawSpill = true
-		}
-		if bestTotal == -1 || rep.Total < bestTotal {
-			bestTotal = rep.Total
-			best = &SizeReport{
-				Total:    rep.Total,
-				Limit:    o.editorLimits().Lines,
-				ByFunc:   rep.ByFunc,
-				PeakLive: maxPressure(fn),
-				Spills:   spillCount,
-				Stack:    stackReport(fn, info, spillCount, o),
-			}
-			if outline != nil {
-				for n := range outline {
-					best.Outlined = append(best.Outlined, n)
-				}
-				sort.Strings(best.Outlined)
-			}
-		}
+		sort.Strings(report.Outlined)
 	}
-	outlines := []map[string]bool{nil}
-	if len(plan) > 0 {
-		outlines = append(outlines, plan)
-	}
-	folds := []bool{false}
-	if info.DataSize > 0 {
-		folds = append(folds, true)
-	}
-	mem2regs := []bool{false}
-	if probe := lowerAndOptimize(info, opts, nil, false, noCheck, true, &diag.Bag{}); probe != nil &&
-		probe.PrivateStack && probe.UserStackManual > 0 && !probe.UserStackDynamic {
-		mem2regs = append(mem2regs, true)
-	}
-	for _, outline := range outlines {
-		for _, noFold := range folds {
-			for _, noMem2Reg := range mem2regs {
-				try(outline, false, noFold, noMem2Reg, false)
-				if len(outline) > 0 {
-					try(outline, true, noFold, noMem2Reg, false)
-				}
-			}
-		}
-	}
-	// Match Compile's size fallback: when the optimised build spills, an
-	// unoptimised build can be shorter.
-	if !noOpt && sawSpill {
-		try(nil, false, false, false, true)
-		if len(plan) > 0 {
-			try(plan, false, false, false, true)
-		}
-	}
-	if best == nil {
-		return nil, fmt.Errorf("compile failed")
-	}
-	return best, nil
+	return report, diags, nil
 }
 
 // compilerBase returns the first stack slot the compiler owns: the data segment

@@ -262,10 +262,24 @@ func applyFileStackPragmas(src []byte, opts Options) Options {
 // register spills.
 const DefaultUserStack = 128
 
+// envEnabled parses a boolean environment switch. Empty, "0", "false", "no"
+// and "off" are false; otherwise a non-empty value enables the switch.
+func envEnabled(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return false
+	}
+	switch strings.ToLower(v) {
+	case "0", "false", "no", "off":
+		return false
+	}
+	return true
+}
+
 // stackEnv merges the stack-related environment switches into opts, so the LSP
 // (spawned with the editor's settings in its environment) behaves like the CLI.
 func stackEnv(opts Options) Options {
-	if !opts.DynamicStack && os.Getenv("IC10C_DYNAMIC_STACK") != "" {
+	if !opts.DynamicStack && envEnabled("IC10C_DYNAMIC_STACK") {
 		opts.DynamicStack = true
 	}
 	if opts.UserStackLimit == 0 {
@@ -275,13 +289,13 @@ func stackEnv(opts Options) Options {
 			}
 		}
 	}
-	if !opts.RedundantDeviceWrites && os.Getenv("IC10C_REDUNDANT_DEVICE_WRITES") != "" {
+	if !opts.RedundantDeviceWrites && envEnabled("IC10C_REDUNDANT_DEVICE_WRITES") {
 		opts.RedundantDeviceWrites = true
 	}
-	if !opts.MergeRenamedTails && os.Getenv("IC10C_MERGE_RENAMED_TAILS") != "" {
+	if !opts.MergeRenamedTails && envEnabled("IC10C_MERGE_RENAMED_TAILS") {
 		opts.MergeRenamedTails = true
 	}
-	if !opts.ExtractSetup && os.Getenv("IC10C_EXTRACT_SETUP") != "" {
+	if !opts.ExtractSetup && envEnabled("IC10C_EXTRACT_SETUP") {
 		opts.ExtractSetup = true
 	}
 	if opts.MaxLines == 0 {
@@ -393,6 +407,19 @@ type Result struct {
 	// Vars is the watch table (source variable -> register per source line) of
 	// the top-level program; Chips[0] mirrors it.
 	Vars []Var
+	// plan records the winning candidate recipe for Size/Graph so they can
+	// reproduce the same lowering Compile selected.
+	plan *compilePlan
+}
+
+// compilePlan is the recipe of one candidate build: the effective Options and
+// the lower/outline variant that produced it.
+type compilePlan struct {
+	opts            Options
+	outline         map[string]bool
+	inlineConstArgs bool
+	forceNoOpt      bool
+	setup           bool
 }
 
 // Compile compiles .icg source into IC10 code.
@@ -555,6 +582,9 @@ func compileResult(name string, src []byte, opts Options) (Result, *diag.Bag, er
 		results = append(results, ChipResult{Name: ch.Name.Name, Code: res.Code, LineMap: res.LineMap, Vars: res.Vars, Loader: loader, Loaders: SplitLoaderLines(loader, opts.editorLimits().Lines), Setup: res.Setup, BusAccess: chipBusAccess(chipAccess, ch.Name.Name)})
 	}
 	checkBusUse(common, busUses, diags)
+	if diags.HasErrors() {
+		return Result{}, diags, firstErr
+	}
 	if len(results) == 0 {
 		return Result{}, diags, firstErr
 	}
@@ -757,6 +787,7 @@ func compileInfo(info *sema.Info, opts Options, diags *diag.Bag) (Result, error)
 			return
 		}
 		mergeDiags(diags, cand)
+		plan := &compilePlan{opts: o, outline: outline, inlineConstArgs: inlineConstArgs, forceNoOpt: forceNoOpt}
 		code, lineMap, vars, spills, err := generate(fn, info, o)
 		if err == nil {
 			// Only look for a smaller unoptimised build when it could matter:
@@ -775,18 +806,18 @@ func compileInfo(info *sema.Info, opts Options, diags *diag.Bag) (Result, error)
 		// needs a loader (data segment: reusing it is free), or when explicitly
 		// asked (--extract-setup).
 		if err == nil && info.DataSize == 0 && !o.ExtractSetup {
-			consider(Result{Code: code, LineMap: lineMap, Vars: vars})
+			consider(Result{Code: code, LineMap: lineMap, Vars: vars, plan: plan})
 			return
 		}
 		if err == nil {
 			// Extraction is not required (data segment, or --extract-setup): keep
 			// the plain runtime as a candidate so the shorter one wins.
-			consider(Result{Code: code, LineMap: lineMap, Vars: vars})
+			consider(Result{Code: code, LineMap: lineMap, Vars: vars, plan: plan})
 		}
 		setup := opt.SplitSetup(fn, o.ExtractSetup)
 		if setup == nil {
 			if err == nil {
-				consider(Result{Code: code, LineMap: lineMap, Vars: vars})
+				consider(Result{Code: code, LineMap: lineMap, Vars: vars, plan: plan})
 			} else {
 				bestErr = err
 			}
@@ -794,7 +825,7 @@ func compileInfo(info *sema.Info, opts Options, diags *diag.Bag) (Result, error)
 		}
 		if oerr := opt.Optimize(fn); oerr != nil {
 			if err == nil {
-				consider(Result{Code: code, LineMap: lineMap, Vars: vars})
+				consider(Result{Code: code, LineMap: lineMap, Vars: vars, plan: plan})
 			} else {
 				bestErr = err
 			}
@@ -803,7 +834,7 @@ func compileInfo(info *sema.Info, opts Options, diags *diag.Bag) (Result, error)
 		runtime, rlineMap, rvars, _, rerr := generate(fn, info, o)
 		if rerr != nil {
 			if err == nil {
-				consider(Result{Code: code, LineMap: lineMap, Vars: vars})
+				consider(Result{Code: code, LineMap: lineMap, Vars: vars, plan: plan})
 			} else {
 				bestErr = rerr
 			}
@@ -812,13 +843,14 @@ func compileInfo(info *sema.Info, opts Options, diags *diag.Bag) (Result, error)
 		loader, _, _, _, lerr := generate(setup, info, o)
 		if lerr != nil {
 			if err == nil {
-				consider(Result{Code: code, LineMap: lineMap, Vars: vars})
+				consider(Result{Code: code, LineMap: lineMap, Vars: vars, plan: plan})
 			} else {
 				bestErr = rerr
 			}
 			return
 		}
-		consider(Result{Code: runtime, LineMap: rlineMap, Vars: rvars, Loader: loader, Setup: true})
+		extractedPlan := &compilePlan{opts: o, outline: outline, inlineConstArgs: inlineConstArgs, forceNoOpt: forceNoOpt, setup: true}
+		consider(Result{Code: runtime, LineMap: rlineMap, Vars: rvars, Loader: loader, Setup: true, plan: extractedPlan})
 	}
 	// Try each outline plan with and without constant data-read folding; the
 	// shortest runtime wins (folding is usually shorter, but not always).
@@ -1116,6 +1148,29 @@ func better(a, b string) bool {
 	return len(a) < len(b)
 }
 
+// materializePlan re-runs the winning candidate recipe so tools (Size, Graph)
+// inspect exactly the IR/colouring that Compile selected.
+func materializePlan(info *sema.Info, base Options, plan *compilePlan) (*ir.Function, Options, error) {
+	if plan == nil {
+		return nil, base, fmt.Errorf("compile failed")
+	}
+	noCheck, _, _ := envSwitches()
+	o := plan.opts
+	fn := lowerAndOptimize(info, o, plan.outline, plan.inlineConstArgs, noCheck, plan.forceNoOpt, &diag.Bag{})
+	if fn == nil {
+		return nil, o, fmt.Errorf("compile failed")
+	}
+	if plan.setup {
+		if opt.SplitSetup(fn, o.ExtractSetup) == nil {
+			return nil, o, fmt.Errorf("compile failed")
+		}
+		if err := opt.Optimize(fn); err != nil {
+			return nil, o, err
+		}
+	}
+	return fn, o, nil
+}
+
 // generate runs register allocation and code generation for a lowered function.
 // It returns the source line map, the debugger watch table and the number of
 // register spill slots used.
@@ -1133,6 +1188,9 @@ func generateColored(fn *ir.Function, info *sema.Info, opts Options) (string, ma
 	}
 	spillMode := regalloc.SpillDB
 	if opts.SpillStack {
+		if fn.ReservedRegs[NumRegs-1] {
+			return "", nil, nil, nil, 0, fmt.Errorf("--spill stack uses r15 as its scratch register; reserveRegs must not include r15")
+		}
 		spillMode = regalloc.SpillStack
 	}
 	colors, spillCount, err := regalloc.AllocateReservedSpillsMode(fn, NumRegs, reserved, spillMode)
@@ -1423,9 +1481,9 @@ func checkInfo(tree *ast.File, name string, diags *diag.Bag, opts Options) *sema
 // envSwitches reads the legacy environment switches once at the public API
 // boundary. Compiler internals take explicit options.
 func envSwitches() (noCheck, noOutline, noOpt bool) {
-	return os.Getenv("IC10C_NO_CHECK") != "",
-		os.Getenv("IC10C_NO_OUTLINE") != "",
-		os.Getenv("IC10C_NO_OPT") != ""
+	return envEnabled("IC10C_NO_CHECK"),
+		envEnabled("IC10C_NO_OUTLINE"),
+		envEnabled("IC10C_NO_OPT")
 }
 
 // lowerAndOptimize lowers a checked program to IR and runs the optimiser.

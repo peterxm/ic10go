@@ -713,7 +713,7 @@ type Num float64
 func (n *Num) UnmarshalJSON(b []byte) error {
 	s := strings.Trim(string(b), `"`)
 	switch s {
-	case "":
+	case "", "null":
 		return nil
 	case "NaN":
 		*n = Num(math.NaN())
@@ -815,9 +815,9 @@ type DeviceState struct {
 // index, the network's ReferenceId, and the eight Channel0..7 values (nil for a
 // channel that has never been written).
 type ConnectionState struct {
-	Port     int        `json:"port"`
-	Net      int        `json:"net,omitempty"`
-	Channels []*float64 `json:"channels"`
+	Port     int    `json:"port"`
+	Net      int    `json:"net,omitempty"`
+	Channels []*Num `json:"channels"`
 }
 
 // SlotState is one logic slot (inventory slot) of a device.

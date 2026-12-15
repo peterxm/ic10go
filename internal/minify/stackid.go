@@ -34,18 +34,23 @@ func StackFold(src string, ids map[int]int) (string, error) {
 		return src, nil
 	}
 	raw := strings.Split(src, "\n")
-	items, labels, defs := parse(raw)
+	items, labels, _ := parse(raw)
+	// Defines are position independent; aliases bind in source order (a later
+	// rebinding must not rewrite earlier lines).
+	cur := map[string][]string{}
+	for _, it := range items {
+		if it.kind == kDef && len(it.toks) >= 3 && strings.EqualFold(it.toks[0], "define") {
+			cur[it.name] = it.toks[2:]
+		}
+	}
 	for i := range items {
+		if items[i].kind == kDef && len(items[i].toks) >= 3 && strings.EqualFold(items[i].toks[0], "alias") {
+			cur[items[i].name] = items[i].toks[2:]
+			continue
+		}
 		if items[i].kind == kInstr {
-			items[i].toks = expand(items[i].toks, defs, labels)
+			items[i].toks = expand(items[i].toks, cur, labels)
 			items[i].tgt = targetPos(items[i].toks)
-			if items[i].tgt < 0 {
-				// targetPos ignores br*/jr because they are relative; the fold
-				// still needs their target, which is the last operand.
-				if idx, ok := relativeTargetPos(items[i].toks); ok {
-					items[i].tgt = idx
-				}
-			}
 		}
 	}
 	idxOf := make(map[int]int, len(items)) // source line -> item index
@@ -297,15 +302,48 @@ func foldLoop(items []item, br, pop, sp int, spKnown bool, ids map[int]int,
 			return nil, 0, false
 		}
 	}
+	// Map the instructions of one body copy to their output offset so a nested
+	// relative branch can be re-aimed at the corresponding line of each copy.
+	var bodyIdx []int
+	pos := map[int]int{}
+	for k := pop + 1; k < br; k++ {
+		if items[k].kind != kInstr {
+			continue
+		}
+		if _, _, _, isBranch := ic10asm.BranchInfo(strings.ToLower(items[k].toks[0])); isBranch || strings.EqualFold(items[k].toks[0], "jr") {
+			if _, ok := tgtItem[k]; !ok {
+				return nil, 0, false // dynamic branch inside the copied body
+			}
+		}
+		pos[k] = len(bodyIdx)
+		bodyIdx = append(bodyIdx, k)
+	}
+	bodyLen := len(bodyIdx)
 	var out []string
 	for s := sp; s >= j; s-- {
 		id := strconv.Itoa(ids[s])
-		for k := pop + 1; k < br; k++ {
+		for off, k := range bodyIdx {
 			it := items[k]
-			if it.kind != kInstr {
-				continue
+			toks := append([]string(nil), it.toks...)
+			op := strings.ToLower(toks[0])
+			if _, _, _, isBranch := ic10asm.BranchInfo(op); (isBranch || op == "jr") && isRelativeBranch(op) {
+				if t, ok := tgtItem[k]; ok {
+					targetOff := bodyLen
+					if t != br {
+						if p, ok := pos[t]; ok {
+							targetOff = p
+						}
+					}
+					if idx, ok := relativeTargetPos(toks); ok {
+						if strings.EqualFold(op, "jr") {
+							// jr is relative to the current line; the branch text is
+							// rewritten with the new within-copy offset.
+						}
+						toks[idx] = strconv.Itoa(targetOff - off)
+					}
+				}
 			}
-			out = append(out, substituteDev(it.toks, dev, id))
+			out = append(out, substituteDev(toks, dev, id))
 		}
 	}
 	// Keep the sp the loop would have left: later code (another group's pop, or

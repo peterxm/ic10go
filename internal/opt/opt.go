@@ -32,6 +32,7 @@ type pass struct {
 // constant where x is known non-negative.
 func nonnegFold(fn *ir.Function) bool {
 	fn.BuildCFG()
+	ni := ir.AnalyzeNaN(fn)
 	defs := map[*ir.Reg]ir.Instr{}
 	all := map[*ir.Reg]bool{}
 	for _, b := range fn.Blocks {
@@ -83,8 +84,12 @@ func nonnegFold(fn *ir.Function) bool {
 			first := true
 			for _, p := range b.Preds {
 				o := transfer(in[p], p)
-				if f := nonnegOnEdge(p.Term, b); f != nil {
-					o[f] = true
+				// `!(r < 0)` is not `r >= 0` under NaN: only infer the edge fact
+				// when the comparison operands are provably not NaN.
+				if br, ok := p.Term.(*ir.Br); ok && ni.ValFree(p, br.A) && ni.ValFree(p, br.B) {
+					if f := nonnegOnEdge(p.Term, b); f != nil {
+						o[f] = true
+					}
 				}
 				if first {
 					merged = o
@@ -871,7 +876,7 @@ func evalConst(i ir.Instr, state map[*ir.Reg]*ir.Const) *ir.Const {
 			}
 		}
 	case *ir.Select:
-		if c, ok := resolve(v.Cond).(*ir.Const); ok {
+		if c, ok := resolve(v.Cond).(*ir.Const); ok && c.Special == "" && c.Raw == "" {
 			if c.V != 0 {
 				if r, ok := resolve(v.Then).(*ir.Const); ok {
 					return r
@@ -1099,7 +1104,7 @@ func foldConst(i ir.Instr) (ir.Instr, bool) {
 			}
 		}
 	case *ir.Select:
-		if cc, ok := v.Cond.(*ir.Const); ok {
+		if cc, ok := v.Cond.(*ir.Const); ok && cc.Special == "" && cc.Raw == "" {
 			if cc.V != 0 {
 				return &ir.Assign{Dst: v.Dst, Src: v.Then}, true
 			}
@@ -1174,12 +1179,7 @@ func simplifyInstr(i ir.Instr) (ir.Instr, bool) {
 				return &ir.Assign{Dst: v.Dst, Src: v.A}, true
 			}
 		case ir.Add:
-			if isConstVal(v.B, 0) {
-				return &ir.Assign{Dst: v.Dst, Src: v.A}, true
-			}
-			if isConstVal(v.A, 0) {
-				return &ir.Assign{Dst: v.Dst, Src: v.B}, true
-			}
+			// x + 0 is not an identity in IEEE arithmetic: (-0) + (+0) = +0.
 		case ir.Sub:
 			if isConstVal(v.B, 0) {
 				return &ir.Assign{Dst: v.Dst, Src: v.A}, true
@@ -1273,8 +1273,20 @@ func redundantLoads(fn *ir.Function) bool {
 			for _, d := range deps {
 				byReg[d] = append(byReg[d], key)
 			}
+			// A forwarded store-to-load value is held in a register; redefining
+			// that register must also invalidate the cached key.
+			if r, ok := val.(*ir.Reg); ok {
+				byReg[r] = append(byReg[r], key)
+			}
 		}
 		for idx, ins := range b.Instrs {
+			// A redefinition of a register used as a load index or as a
+			// forwarded value invalidates every cached key that depends on it.
+			// Do this before handling a load, whose destination may overwrite
+			// such a register.
+			if d := ir.DefOf(ins); d != nil {
+				invalidateReg(d)
+			}
 			if key, dev, dst, deps, ok := loadKey(ins); ok {
 				if r, found := seen[key]; found {
 					b.Instrs[idx] = &ir.Assign{Dst: dst, Src: r}
@@ -1284,16 +1296,15 @@ func redundantLoads(fn *ir.Function) bool {
 				}
 				continue
 			}
-			// A redefinition of a register used as a load index invalidates
-			// every load keyed on it.
-			if d := ir.DefOf(ins); d != nil {
-				invalidateReg(d)
-			}
 			switch v := ins.(type) {
 			case *ir.Store:
 				invalidate(v.Dev)
 			case *ir.StoreSlot:
-				invalidate(v.Dev)
+				if v.DevPtr != nil || v.Dev == "" {
+					clearAll()
+				} else {
+					invalidate(v.Dev)
+				}
 			case *ir.StoreDyn:
 				// A dynamic write targets a known port or a runtime device id;
 				// invalidate that device, or every load for a runtime id.
@@ -1871,6 +1882,9 @@ func loadWrite(i ir.Instr) loadKill {
 	case *ir.Store:
 		return loadKill{dev: v.Dev}
 	case *ir.StoreSlot:
+		if v.DevPtr != nil || v.Dev == "" {
+			return loadKill{all: true}
+		}
 		return loadKill{dev: v.Dev}
 	case *ir.StoreSpecial:
 		return loadKill{dev: v.Name}
@@ -2214,6 +2228,25 @@ func selectMinMax(fn *ir.Function) bool {
 			if !ni.ValFree(b, cmp.A) || !ni.ValFree(b, cmp.B) {
 				continue
 			}
+			// The comparison operands must still hold the same values at the
+			// select: a redefinition between the cmp and the select makes the
+			// min/max fold use the new value as the old comparison result.
+			stale := false
+			for k := j + 1; k < i; k++ {
+				d := ir.DefOf(b.Instrs[k])
+				if d == nil {
+					continue
+				}
+				if r, ok := cmp.A.(*ir.Reg); ok && r == d {
+					stale = true
+				}
+				if r, ok := cmp.B.(*ir.Reg); ok && r == d {
+					stale = true
+				}
+			}
+			if stale {
+				continue
+			}
 			b.Instrs[i] = &ir.Bin{Op: op, Dst: sel.Dst, A: cmp.A, B: cmp.B}
 			changed = true
 		}
@@ -2235,7 +2268,9 @@ func tailCall(fn *ir.Function) bool {
 	changed := false
 	for _, b := range fn.Blocks {
 		call, ok := b.Term.(*ir.Call)
-		if !ok || call.Target == nil || call.Return == nil {
+		if !ok || call.Target == nil || call.Return == nil || call.Nested {
+			// A nested outlined call clobbers ra itself (push/pop around it),
+			// so it must not be tail-called.
 			continue
 		}
 		ret := call.Return
@@ -2395,7 +2430,7 @@ func fuseBranches(fn *ir.Function) bool {
 		cond, a := br.Cond, br.A
 		if br.B != nil {
 			c, isConst := br.B.(*ir.Const)
-			if !isConst || c.V != 0 || (br.Cond != ir.Eq && br.Cond != ir.Ne) {
+			if !isConst || c.Special != "" || c.Raw != "" || c.V != 0 || (br.Cond != ir.Eq && br.Cond != ir.Ne) {
 				continue
 			}
 			if br.Cond == ir.Eq {
@@ -2410,6 +2445,18 @@ func fuseBranches(fn *ir.Function) bool {
 		r, ok := a.(*ir.Reg)
 		if !ok || uses[r] != 1 {
 			continue
+		}
+		redefinedAfter := func(v ir.Value, idx int) bool {
+			r, isReg := v.(*ir.Reg)
+			if !isReg {
+				return false
+			}
+			for i := idx + 1; i < len(b.Instrs); i++ {
+				if ir.DefOf(b.Instrs[i]) == r {
+					return true
+				}
+			}
+			return false
 		}
 		probe := func(target *ir.Reg) (int, *ir.Cmp, *ir.Builtin, bool) {
 			for i, ins := range b.Instrs {
@@ -2443,6 +2490,12 @@ func fuseBranches(fn *ir.Function) bool {
 			}
 		}
 		if !ok {
+			continue
+		}
+		if cmp != nil && (redefinedAfter(cmp.A, idx) || redefinedAfter(cmp.B, idx)) {
+			continue
+		}
+		if set != nil && redefinedAfter(set.Args[0], idx) {
 			continue
 		}
 		if set != nil {
@@ -2507,7 +2560,7 @@ func fuseBranches(fn *ir.Function) bool {
 		cond, a := br.Cond, br.A
 		if br.B != nil {
 			c, isConst := br.B.(*ir.Const)
-			if !isConst || c.V != 0 || (br.Cond != ir.Eq && br.Cond != ir.Ne) {
+			if !isConst || c.Special != "" || c.Raw != "" || c.V != 0 || (br.Cond != ir.Eq && br.Cond != ir.Ne) {
 				continue
 			}
 			if br.Cond == ir.Eq {
@@ -2542,6 +2595,19 @@ func fuseBranches(fn *ir.Function) bool {
 		type pred struct {
 			cond ir.Cond
 			a, b ir.Value
+			at   int
+		}
+		redefAfter := func(v ir.Value, at int) bool {
+			r, isReg := v.(*ir.Reg)
+			if !isReg {
+				return false
+			}
+			for j := at + 1; j < len(b.Instrs); j++ {
+				if ir.DefOf(b.Instrs[j]) == r {
+					return true
+				}
+			}
+			return false
 		}
 		var predIn func(ir.Value) (pred, bool)
 		predIn = func(v ir.Value) (pred, bool) {
@@ -2549,16 +2615,16 @@ func fuseBranches(fn *ir.Function) bool {
 			if !ok || uses[rr] != 1 {
 				return pred{}, false
 			}
-			for _, ins := range b.Instrs {
+			for idx, ins := range b.Instrs {
 				if ir.DefOf(ins) != rr {
 					continue
 				}
 				switch iv := ins.(type) {
 				case *ir.Cmp:
-					return pred{iv.Cond, iv.A, iv.B}, true
+					return pred{iv.Cond, iv.A, iv.B, idx}, true
 				case *ir.Builtin:
 					if iv.Name == "isNaN" && len(iv.Args) == 1 {
-						return pred{ir.NaN, iv.Args[0], nil}, true
+						return pred{ir.NaN, iv.Args[0], nil, idx}, true
 					}
 				case *ir.Assign:
 					// `x = cmp(...)`: the lowerer materialises a comparison then
@@ -2575,6 +2641,10 @@ func fuseBranches(fn *ir.Function) bool {
 		c1, ok1 := predIn(combine.A)
 		c2, ok2 := predIn(combine.B)
 		if !ok1 || !ok2 {
+			continue
+		}
+		if redefAfter(c1.a, c1.at) || redefAfter(c1.b, c1.at) ||
+			redefAfter(c2.a, c2.at) || redefAfter(c2.b, c2.at) {
 			continue
 		}
 		isMax := combine.Op == ir.Max
@@ -2620,6 +2690,20 @@ func eliminatePushPop(fn *ir.Function) bool {
 			val ir.Value
 			idx int
 		}
+		defs := map[*ir.Reg][]int{}
+		for i, ins := range b.Instrs {
+			if d := ir.DefOf(ins); d != nil {
+				defs[d] = append(defs[d], i)
+			}
+		}
+		redefinedBetween := func(r *ir.Reg, lo, hi int) bool {
+			for _, at := range defs[r] {
+				if at > lo && at < hi {
+					return true
+				}
+			}
+			return false
+		}
 		var stack []pushed
 		remove := map[int]bool{}
 		replace := map[int]ir.Value{}
@@ -2637,6 +2721,10 @@ func eliminatePushPop(fn *ir.Function) bool {
 				}
 				top := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
+				// Forward only a value that did not change between push and pop.
+				if r, isReg := top.val.(*ir.Reg); isReg && redefinedBetween(r, top.idx, i) {
+					continue
+				}
 				remove[top.idx] = true
 				replace[i] = top.val
 			}
@@ -2684,17 +2772,13 @@ func blockHasRelativeStackAccess(b *ir.Block) bool {
 			case "peek":
 				return true
 			case "poke":
-				if len(v.Args) == 2 {
-					if _, ok := v.Args[0].(*ir.Const); !ok {
-						return true
-					}
-				}
+				// An absolute poke can still alias the pushed slot when sp
+				// happens to point there; keep the elimination conservative.
+				return true
 			case "get", "put":
 				if len(v.Args) >= 2 {
 					if d, ok := v.Args[0].(*ir.Device); ok && d.Name == "db" {
-						if _, ok := v.Args[1].(*ir.Const); !ok {
-							return true
-						}
+						return true
 					}
 				}
 			}
@@ -2727,11 +2811,11 @@ func redundantDeviceStores(fn *ir.Function) bool {
 		}
 		last := map[string]*ir.Const{}
 		// pending maps a target to the write that is currently the only one the
-		// program could see, as (block, index): the chain is straight-line, so a
-		// later block can still make an earlier block's write dead. Drops are
-		// applied once the whole chain has been walked.
+		// program could see. A write's identity is its IR instruction (the block
+		// may have been compacted in place since), so drops are applied once the
+		// whole chain has been walked.
 		pending := map[string]blockRef{}
-		drops := map[*ir.Block][]int{}
+		drops := map[*ir.Block]map[ir.Instr]bool{}
 		var chain []*ir.Block
 		for b := start; b != nil && !done[b]; b = nextStraightLine(b) {
 			done[b] = true
@@ -2739,16 +2823,13 @@ func redundantDeviceStores(fn *ir.Function) bool {
 			redundantStoresInRegion(b, last, pending, drops, &changed)
 		}
 		for _, b := range chain {
-			if len(drops[b]) == 0 {
+			dropSet := drops[b]
+			if len(dropSet) == 0 {
 				continue
 			}
-			dropSet := map[int]bool{}
-			for _, i := range drops[b] {
-				dropSet[i] = true
-			}
 			kept := b.Instrs[:0]
-			for i, ins := range b.Instrs {
-				if dropSet[i] {
+			for _, ins := range b.Instrs {
+				if dropSet[ins] {
 					continue
 				}
 				kept = append(kept, ins)
@@ -2761,58 +2842,65 @@ func redundantDeviceStores(fn *ir.Function) bool {
 
 // redundantStoresInRegion scans one straight-line region, dropping a constant
 // device write whose key already holds the same constant.
-// blockRef is a write's position: the block it is in and its index there.
+// blockRef is a write's identity: the block it is in and the instruction.
 type blockRef struct {
 	b   *ir.Block
-	idx int
+	ins ir.Instr
 }
 
 // redundantStoresInRegion rewrites one block of a straight-line chain in place.
 // It records, in drops, the earlier writes that a later write makes invisible.
-func redundantStoresInRegion(b *ir.Block, last map[string]*ir.Const, pending map[string]blockRef, drops map[*ir.Block][]int, changed *bool) {
+func redundantStoresInRegion(b *ir.Block, last map[string]*ir.Const, pending map[string]blockRef, drops map[*ir.Block]map[ir.Instr]bool, changed *bool) {
 	clearDev := func(dev string, keep string) {
-		for k, r := range pending {
+		for k := range pending {
 			if strings.HasPrefix(k, dev+"|") && k != keep {
-				_ = r
 				delete(pending, k)
+			}
+		}
+		// Another logic/slot write on the same device may change this logic's
+		// value, so its recorded value is no longer trustworthy either.
+		for k := range last {
+			if strings.HasPrefix(k, dev+"|") && k != keep {
+				delete(last, k)
 			}
 		}
 	}
 	out := b.Instrs[:0]
-	for i, ins := range b.Instrs {
+	for _, ins := range b.Instrs {
 		key, isStore := deviceTarget(ins)
 		if isStore {
-			if c, ok := constStoreValue(ins); ok {
+			dev := key[:strings.IndexByte(key, '|')]
+			c, constVal := constStoreValue(ins)
+			if constVal {
 				if prev, seen := last[key]; seen && sameConst(prev, c) {
 					*changed = true
 					continue
 				}
+			}
+			// A write to another logic of the same device may change this value,
+			// so clear other keys first but keep this target's own key.
+			clearDev(dev, key)
+			if constVal {
 				last[key] = c
 			} else {
 				// A store we cannot see through (a register, an expression) leaves
-				// the device holding something unknown, so the recorded value must
-				// be forgotten: otherwise a later identical constant store looks
-				// redundant and is dropped, changing the final device value
-				// (measured: `s d0 On 1; s d0 On r0; s d0 On 1` lost the trailing
-				// constant, leaving the LED at r0's value).
+				// the device holding something unknown; forget the recorded value.
 				delete(last, key)
 			}
-			dev := key[:strings.IndexByte(key, '|')]
 			// A later write to this target makes the pending one invisible to the
-			// program (the device still sees it): drop the earlier one. A write to
-			// another logic of the same device may change this value, so those
-			// pendings go too.
-			clearDev(dev, key)
+			// program (the device still sees it): drop the earlier one.
 			if r, seen := pending[key]; seen {
-				drops[r.b] = append(drops[r.b], r.idx)
+				if drops[r.b] == nil {
+					drops[r.b] = map[ir.Instr]bool{}
+				}
+				drops[r.b][r.ins] = true
 				*changed = true
 			}
 			out = append(out, ins)
-			pending[key] = blockRef{b: b, idx: i}
+			pending[key] = blockRef{b: b, ins: ins}
 			continue
 		}
 		if dev, ok := deviceLoadDev(ins); ok {
-			// Reading the device consumes whatever was written before.
 			clearDev(dev, "")
 		}
 		if mayChangeDeviceState(ins) {
@@ -2834,6 +2922,9 @@ func constStoreValue(ins ir.Instr) (*ir.Const, bool) {
 		if v.DevPtr != nil {
 			return nil, false
 		}
+		if _, ok := v.Index.(*ir.Const); !ok {
+			return nil, false
+		}
 		c, ok := v.Src.(*ir.Const)
 		return c, ok
 	}
@@ -2847,13 +2938,14 @@ func deviceTarget(ins ir.Instr) (string, bool) {
 	case *ir.Store:
 		return v.Dev + "|" + v.Logic, true
 	case *ir.StoreSlot:
-		if v.DevPtr != nil {
+		if v.DevPtr != nil || v.Dev == "" {
 			return "", false
 		}
-		idx := "?"
-		if c, ok := v.Index.(*ir.Const); ok {
-			idx = strconv.FormatFloat(c.V, 'g', -1, 64)
+		c, ok := v.Index.(*ir.Const)
+		if !ok || c.Special != "" || c.Raw != "" {
+			return "", false
 		}
+		idx := strconv.FormatFloat(c.V, 'g', -1, 64)
 		return v.Dev + "|" + v.Logic + "|" + idx, true
 	case *ir.StoreDyn:
 		if v.DevPtr != nil || v.Dev == "" {
@@ -3429,7 +3521,7 @@ func deadStores(fn *ir.Function) bool {
 				// observable at every tick boundary (the chip is interrupted
 				// after its instruction budget), whatever this program reads
 				// back, so another program can see any intermediate value.
-				if !live[key] && fn.PrivateStack {
+				if !live[key] && fn.PrivateStack && keyDevice(key) == "db" {
 					dead[idx] = true
 				}
 				delete(live, key)
@@ -3538,15 +3630,18 @@ func transferStack(b *ir.Block, liveOut, all map[string]bool, private bool) map[
 // them live. The chip's own stack is only kept live by a relative or dynamic
 // access, unless it is shared (private=false), when every side effect counts.
 func markStackBarrier(live, all map[string]bool, ins ir.Instr, private bool) {
-	if !hasSideEffect(ins) {
+	side := hasSideEffect(ins)
+	chipAccess := marksChipStack(ins) // peek, push/pop, dynamic get/put/poke on db
+	if !side && !chipAccess {
 		return
 	}
-	chipAccess := marksChipStack(ins)
 	for k := range all {
 		isDB := keyDevice(k) == "db"
 		switch {
 		case !isDB:
-			live[k] = true // a device stack is always observable
+			if side {
+				live[k] = true // a device stack is observable through side effects
+			}
 		case !private || chipAccess:
 			live[k] = true
 		}

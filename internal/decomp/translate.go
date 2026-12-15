@@ -40,7 +40,7 @@ var mathFuncs = map[string]bool{
 	"clamp": true, "lerp": true, "ext": true, "ins": true,
 }
 
-var modeNames = []string{"Average", "Sum", "Minimum", "Maximum"}
+var modeNames = []string{"Average", "Sum", "Minimum", "Maximum", "Count"}
 
 func (d *decompiler) a(l icLine, i int) string { return d.operand(l.args[i]) }
 
@@ -268,21 +268,22 @@ func (d *decompiler) translate(l icLine) []string {
 		}
 		return []string{d.jumpStatement(l, 0, true)}
 	case "jr":
-		// A jr with a constant offset is a plain relative goto. A *register*
-		// operand is a relative computed jump, and .icg has no form for it:
-		// jump(expr) is the absolute `j rX`, so rendering it as jump(reg)
-		// silently produced a program that jumps somewhere else entirely
-		// (verified: a --jump-table switch round-tripped to wrong device
-		// values). Treat it like the computed call below -- say so instead.
-		if _, ok := d.jumpTarget(l); !ok {
-			return d.unsupported(l)
-		}
+		// Constant offsets are plain relative gotos; a register offset becomes
+		// jumpRel(expr), preserving the relative form instead of using the
+		// absolute jump(expr).
 		return []string{d.jumpStatement(l, 0, false)}
 	}
 
-	if cond, _, withRA, ok := ic10asm.BranchInfo(l.op); ok {
+	if cond, relative, withRA, ok := ic10asm.BranchInfo(l.op); ok {
 		if !d.jumpTargetOK(l) {
 			return d.unsupported(l)
+		}
+		// A computed relative branch is rendered by jumpStatement with jumpRel;
+		// a relative computed call still has no representation that keeps ra.
+		if relative && withRA {
+			if _, ok := d.jumpTarget(l); !ok {
+				return d.unsupported(l)
+			}
 		}
 		// A computed `-al` branch (b<cond>al ... rX) is a computed call, which
 		// .icg cannot express without dropping the link.
@@ -317,6 +318,10 @@ func (d *decompiler) jumpStatement(l icLine, idx int, withRA bool) string {
 			}
 			return "goto " + d.labelOf(line)
 		}
+		if withRA {
+			return "jump(" + d.operand(l.args[idx]) + ")"
+		}
+		return "jumpRel(" + d.operand(l.args[idx]) + ")"
 	} else if t, ok := d.absolute(l, idx); ok {
 		if withRA {
 			return "call " + d.labelOf(t)

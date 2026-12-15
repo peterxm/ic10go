@@ -33,23 +33,50 @@ func computePureFuncs(info *sema.Info) map[string]bool {
 
 func bodyImpure(body *ast.BlockStmt, pure map[string]bool) bool {
 	impure := false
+	check := func(e ast.Expr) {
+		if e != nil && exprImpure(e, pure) {
+			impure = true
+		}
+	}
 	walkStmt(body, func(s ast.Stmt) {
 		switch v := s.(type) {
 		case *ast.AssignStmt:
-			if isDeviceTarget(v.Lhs) || exprImpure(v.Rhs, pure) {
+			if isDeviceTarget(v.Lhs) {
 				impure = true
 			}
+			check(v.Lhs)
+			check(v.Rhs)
 		case *ast.IncDecStmt:
 			if isDeviceTarget(v.X) {
 				impure = true
 			}
+			check(v.X)
 		case *ast.ExprStmt:
-			if exprImpure(v.X, pure) {
-				impure = true
+			check(v.X)
+		case *ast.DeclStmt:
+			switch d := v.Decl.(type) {
+			case *ast.VarDecl:
+				check(d.Value)
+			case *ast.ConstDecl:
+				check(d.Value)
+			}
+		case *ast.IfStmt:
+			check(v.Cond)
+		case *ast.ForStmt:
+			check(v.Cond)
+		case *ast.RangeStmt:
+			check(v.X)
+		case *ast.SwitchStmt:
+			check(v.Tag)
+			for _, cc := range v.Cases {
+				for _, e := range cc.Exprs {
+					check(e)
+				}
 			}
 		case *ast.ReturnStmt:
-			if v.Result != nil && exprImpure(v.Result, pure) {
-				impure = true
+			check(v.Result)
+			for _, r := range v.Results {
+				check(r)
 			}
 		case *ast.LabelStmt, *ast.GotoStmt, *ast.CallStmt, *ast.RetStmt:
 			impure = true

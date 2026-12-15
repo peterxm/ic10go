@@ -97,16 +97,29 @@ func (t *JmpRA) Uses() []Value           { return nil }
 func (t *JmpRA) Redirect(*Block, *Block) {}
 func (t *JmpRA) Key() string             { return "jmpra" }
 
-func (t *JmpDyn) Successors() []*Block { return t.Table }
-func (t *JmpDyn) Uses() []Value        { return []Value{t.Target} }
+func (t *JmpDyn) Successors() []*Block {
+	return append(append([]*Block(nil), t.Table...), t.All...)
+}
+func (t *JmpDyn) Uses() []Value { return []Value{t.Target} }
 func (t *JmpDyn) Redirect(from, to *Block) {
 	for i, tb := range t.Table {
 		if tb == from {
 			t.Table[i] = to
 		}
 	}
+	for i, tb := range t.All {
+		if tb == from {
+			t.All[i] = to
+		}
+	}
 }
-func (t *JmpDyn) Key() string { return "jmpdyn|" + valueKey(t.Target) }
+func (t *JmpDyn) Key() string {
+	key := "jmpdyn|" + strconv.FormatBool(t.Relative) + "|" + valueKey(t.Target)
+	for _, b := range t.All {
+		key += "|" + blockKey(b)
+	}
+	return key
+}
 
 // ---------------------------------------------------------------------------
 // Ret and conditional terminators

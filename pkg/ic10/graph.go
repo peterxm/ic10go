@@ -1,12 +1,9 @@
 package ic10
 
 import (
-	"strings"
-
 	"ic10go/internal/codegen"
 	"ic10go/internal/diag"
 	"ic10go/internal/ir"
-	"ic10go/internal/lower"
 )
 
 // GraphResult is the control-flow graph of the chosen lowering: the IR function
@@ -21,41 +18,33 @@ type GraphResult struct {
 }
 
 // Graph compiles src and returns the control-flow graph of the same lowering
-// CompileWithOptions would choose (inlined vs outlined, whichever is shorter).
+// CompileWithOptions would choose (including pragmas and candidate selection).
 func Graph(name string, src []byte, opts Options) (*GraphResult, *diag.Bag, error) {
+	opts = stackEnv(opts)
 	opts = applyFileStackPragmas(src, opts)
+	if !opts.Fast {
+		opts.forceTree = dispatchTreePragma(src)
+	}
 	info, diags, private := parseAndCheck(name, src, opts)
 	if info == nil || diags.HasErrors() {
 		return nil, diags, nil
 	}
 	opts.PrivateStack = private
-	noCheck, noOutline, noOpt := envSwitches()
-	plan := lower.PlanOutlines(info, noOutline)
-
-	var best *GraphResult
-	bestLines := -1
-	try := func(outline map[string]bool, inlineConstArgs bool) {
-		fn := lowerAndOptimize(info, opts, outline, inlineConstArgs, noCheck, noOpt, diags)
-		if fn == nil || diags.HasErrors() {
-			return
-		}
-		code, colors, _, _, _, err := generateColored(fn, info, opts)
-		if err != nil {
-			return
-		}
-		order, start := codegen.Layout(fn, colors)
-		if n := strings.Count(code, "\n"); best == nil || n < bestLines {
-			best = &GraphResult{Fn: fn, Order: order, Start: start, Colors: colors}
-			bestLines = n
-		}
+	res, err := compileInfo(info, opts, diags)
+	if err != nil {
+		return nil, diags, err
 	}
-	try(nil, false)
-	if len(plan) > 0 {
-		try(plan, false)
-		try(plan, true)
-	}
-	if best == nil {
+	if res.plan == nil || res.Code == "" {
 		return nil, diags, nil
 	}
-	return best, diags, nil
+	fn, o, err := materializePlan(info, opts, res.plan)
+	if err != nil {
+		return nil, diags, err
+	}
+	_, colors, _, _, _, err := generateColored(fn, info, o)
+	if err != nil {
+		return nil, diags, err
+	}
+	order, start := codegen.Layout(fn, colors)
+	return &GraphResult{Fn: fn, Order: order, Start: start, Colors: colors}, diags, nil
 }

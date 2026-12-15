@@ -3,23 +3,23 @@ l r0 d1 Setting
 bnez r0 5
 move r0 0
 j 14
-blt r0 1 7
-ble r0 9 13
-blt r0 10 9
-ble r0 99 11
-move r0 3
+blt r0 1 9
+bgt r0 9 9
+move r0 1
 j 14
+blt r0 10 13
+bgt r0 99 13
 move r0 2
 j 14
-move r0 1
+move r0 3
 bnez r0 17
 s d1 Mode 0
 j 22
-blt r0 1 19
-ble r0 2 21
-s d1 Mode 2
-j 22
+blt r0 1 21
+bgt r0 2 21
 s d1 Mode 1
+j 22
+s d1 Mode 2
 move r2 0
 move r1 0
 bge r1 5 34

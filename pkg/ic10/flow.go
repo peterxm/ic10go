@@ -19,6 +19,12 @@ func Flow(name string, src []byte, opts Options) (*ast.File, *diag.Bag, error) {
 	if diags.HasErrors() {
 		return nil, diags, nil
 	}
+	if opts.Imports {
+		expandImports(tree, name, opts.LibDirs, diags)
+		if diags.HasErrors() {
+			return nil, diags, nil
+		}
+	}
 	sema.CheckWithOptions(tree, diags, sema.Options{
 		FixedDataBase: fixedDataBase(opts),
 		AutoTable:     opts.AutoTable,

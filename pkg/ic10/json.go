@@ -278,22 +278,27 @@ func BuildJSON(name string, src []byte, opts Options) (BuildResult, error) {
 		if ch.Name != "" {
 			multi = true
 		}
-		res.Chips = append(res.Chips, ChipJSON{
+		chipJSON := ChipJSON{
 			Name:    ch.Name,
 			Code:    ch.Code,
 			Lines:   splitLines(ch.Code),
 			Stats:   StatsOf(ch.Code),
 			Loader:  ch.Loader,
-			Loaders: ch.Loaders,
 			Setup:   ch.Setup,
 			LineMap: ch.LineMap,
 			Vars:    ch.Vars,
-		})
+		}
+		if len(ch.Loaders) > 1 {
+			chipJSON.Loaders = ch.Loaders
+		}
+		res.Chips = append(res.Chips, chipJSON)
 	}
 	if compiled.Loader != "" {
 		res.Data.Needed = true
 		res.Data.Loader = compiled.Loader
-		res.Data.Loaders = compiled.Loaders
+		if len(compiled.Loaders) > 1 {
+			res.Data.Loaders = compiled.Loaders
+		}
 		res.Data.Setup = compiled.Setup
 	}
 	// The data segment range can be inspected independently of code generation,

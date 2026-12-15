@@ -175,11 +175,21 @@ func minify(src string, opt Options) (string, error) {
 		case kInstr:
 			toks := it.toks
 			if it.tgt >= 0 {
+				op := strings.ToLower(it.toks[0])
+				_, relative, _, _ := ic10asm.BranchInfo(op)
+				if op == "jr" {
+					relative = true
+				}
 				_, isLabel := labels[it.toks[it.tgt]]
 				if !(isLabel && opt.KeepLabels) {
 					if t, ok := targetByLine[it.orig]; ok {
 						toks = append([]string(nil), it.toks...)
-						toks[it.tgt] = strconv.Itoa(mapTarget(t))
+						if relative {
+							// Relative target is an offset from this instruction.
+							toks[it.tgt] = strconv.Itoa(mapTarget(t) - s.out)
+						} else {
+							toks[it.tgt] = strconv.Itoa(mapTarget(t))
+						}
 					}
 				}
 			}
@@ -320,14 +330,14 @@ func targetPos(toks []string) int {
 	}
 	op := strings.ToLower(toks[0])
 	switch op {
-	case "j", "jal":
+	case "j", "jal", "jr":
 		if len(toks) >= 2 {
 			return 1
 		}
 		return -1
 	}
-	cond, relative, _, ok := ic10asm.BranchInfo(op)
-	if !ok || relative {
+	cond, _, _, ok := ic10asm.BranchInfo(op)
+	if !ok {
 		return -1
 	}
 	idx := 1 + ic10asm.TargetIndex(cond)
@@ -340,16 +350,26 @@ func targetPos(toks []string) int {
 // branchTarget reports the original line an instruction branches to.
 func branchTarget(it *item, labels map[string]int) (int, bool, bool) {
 	if it.tgt < 0 {
-		op := ""
-		if len(it.toks) > 0 {
-			op = strings.ToLower(it.toks[0])
-		}
-		if _, relative, _, ok := ic10asm.BranchInfo(op); ok && relative {
-			return 0, true, false
-		}
 		return 0, false, false
 	}
+	op := strings.ToLower(it.toks[0])
+	relative := op == "jr"
+	if !relative {
+		_, relative, _, _ = ic10asm.BranchInfo(op)
+	}
 	tok := it.toks[it.tgt]
+	if relative {
+		// Relative branch: a label names the target line directly; a number is
+		// an offset from this instruction's original line. A register (jr rN or
+		// br<cond> ... rN) is a dynamic target and disables DCE.
+		if l, ok := labels[tok]; ok {
+			return l, true, true
+		}
+		if n, err := strconv.Atoi(tok); err == nil {
+			return it.orig + n, true, true
+		}
+		return 0, true, false
+	}
 	if l, ok := labels[tok]; ok {
 		return l, true, true
 	}

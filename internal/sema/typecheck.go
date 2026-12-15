@@ -84,6 +84,10 @@ type typeChecker struct {
 	// resultCount is how many values the function returns (0 void, 1 single,
 	// >1 for `func f() (num, num)`).
 	resultCount int
+	// Lexical break/continue context. Break is valid in a loop or switch,
+	// continue only in a loop; labelled forms are checked by the lowerer.
+	loopDepth  int
+	breakDepth int
 }
 
 // checkBodies type-checks every function body. It runs only when the
@@ -114,6 +118,9 @@ func (c *typeChecker) checkFunc(fi *FuncInfo) {
 		}
 	}
 	c.result = d.Result
+	if c.result == "void" {
+		c.result = ""
+	}
 	c.resultCount = fi.Results
 	if d.Body == nil {
 		return
@@ -221,14 +228,22 @@ func (c *typeChecker) checkStmt(s ast.Stmt) {
 			c.expr(v.Cond)
 		}
 		c.checkStmt(v.Post)
+		c.loopDepth++
+		c.breakDepth++
 		c.checkStmt(v.Body)
+		c.breakDepth--
+		c.loopDepth--
 		c.popScope()
 	case *ast.RangeStmt:
 		c.pushScope()
 		c.expr(v.X)
 		c.declare(v.Key, Num)
 		c.declare(v.Value, Num)
+		c.loopDepth++
+		c.breakDepth++
 		c.checkStmt(v.Body)
+		c.breakDepth--
+		c.loopDepth--
 		c.popScope()
 	case *ast.SwitchStmt:
 		c.pushScope()
@@ -236,6 +251,7 @@ func (c *typeChecker) checkStmt(s ast.Stmt) {
 		if v.Tag != nil {
 			c.expr(v.Tag)
 		}
+		c.breakDepth++
 		for _, cc := range v.Cases {
 			for _, e := range cc.Exprs {
 				c.expr(e)
@@ -248,7 +264,16 @@ func (c *typeChecker) checkStmt(s ast.Stmt) {
 			c.checkStmts(cc.Body)
 			c.popScope()
 		}
+		c.breakDepth--
 		c.popScope()
+	case *ast.BreakStmt:
+		if v.Label == nil && c.breakDepth == 0 {
+			c.diags.Errorf(v.Pos(), "break outside of loop or switch")
+		}
+	case *ast.ContinueStmt:
+		if v.Label == nil && c.loopDepth == 0 {
+			c.diags.Errorf(v.Pos(), "continue outside of loop")
+		}
 	case *ast.ReturnStmt:
 		switch {
 		case len(v.Results) > 0:
@@ -260,6 +285,9 @@ func (c *typeChecker) checkStmt(s ast.Stmt) {
 			}
 		case v.Result != nil:
 			c.expr(v.Result)
+			if c.result == "" && c.resultCount == 0 {
+				c.diags.Errorf(v.Pos(), "void function must not return a value")
+			}
 			if c.resultCount > 1 {
 				c.diags.Errorf(v.Pos(), "function returns %d values, but this returns 1", c.resultCount)
 			}
@@ -295,6 +323,9 @@ func (c *typeChecker) checkAssign(s *ast.AssignStmt) {
 	}
 	rhs := c.expr(s.Rhs)
 	if id, ok := s.Lhs.(*ast.Ident); ok {
+		if rhs == Void {
+			c.diags.Errorf(s.Rhs.Pos(), "cannot assign a void value")
+		}
 		if s.Op == token.Define {
 			c.declare(id, rhs)
 			return
@@ -413,8 +444,10 @@ func (c *typeChecker) inferSelector(v *ast.SelectorExpr) Type {
 	case *ast.DeviceLit:
 		return Num
 	case *ast.Ident:
-		if _, ok := c.info.Buses[x.Name]; ok {
-			return Num
+		if _, shadowed := c.lookup(x.Name); !shadowed {
+			if _, ok := c.info.Buses[x.Name]; ok {
+				return Num
+			}
 		}
 		if t, _ := c.lookup(x.Name); t == Device || t == Data {
 			return Num
@@ -435,8 +468,10 @@ func (c *typeChecker) inferIndex(v *ast.IndexExpr) Type {
 	if inner, ok := v.X.(*ast.IndexExpr); ok {
 		if sel, ok := inner.X.(*ast.SelectorExpr); ok {
 			if id, ok := sel.X.(*ast.Ident); ok {
-				if _, isBus := c.info.Buses[id.Name]; isBus {
-					return Num
+				if _, shadowed := c.lookup(id.Name); !shadowed {
+					if _, isBus := c.info.Buses[id.Name]; isBus {
+						return Num
+					}
 				}
 			}
 		}
@@ -490,7 +525,7 @@ func builtinResultType(name string) Type {
 		return Num
 	case "str":
 		return Str
-	case "write", "writeDev", "setIreg", "jump", "reserveRegs":
+	case "write", "writeDev", "setIreg", "jump", "jumpRel", "reserveRegs":
 		return Void
 	case "isSet", "isUnset", "isNaN", "isNotNaN",
 		"approx", "approxZero", "notApprox", "notApproxZero",

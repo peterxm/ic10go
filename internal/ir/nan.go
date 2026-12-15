@@ -17,10 +17,12 @@ import "math"
 type NaNInfo struct {
 	global map[*Reg]bool
 	guard  map[*Block]map[*Reg]bool
+	mayInf map[*Reg]bool
 }
 
 func AnalyzeNaN(fn *Function) *NaNInfo {
-	return &NaNInfo{global: nanFreeRegs(fn), guard: guardedRegs(fn)}
+	inf := mayInfRegs(fn)
+	return &NaNInfo{global: nanFreeRegs(fn, inf), guard: guardedRegs(fn), mayInf: inf}
 }
 
 func (ni *NaNInfo) RegFree(b *Block, r *Reg) bool {
@@ -59,7 +61,7 @@ func (ni *NaNInfo) BranchInvertible(b *Block, br *Br) bool {
 // Registers are SSA-like (a mutable variable has several definitions), so a
 // register is free when every definition is free; the fixpoint starts
 // optimistic and shrinks, which keeps loop counters free.
-func nanFreeRegs(fn *Function) map[*Reg]bool {
+func nanFreeRegs(fn *Function, mayInf map[*Reg]bool) map[*Reg]bool {
 	defs := map[*Reg][]Instr{}
 	regs := map[*Reg]bool{}
 	for _, b := range fn.Blocks {
@@ -82,6 +84,7 @@ func nanFreeRegs(fn *Function) map[*Reg]bool {
 		free[r] = true
 	}
 	freeVal := func(v Value) bool { return nanFreeValue(v, free) }
+	infVal := func(v Value) bool { return mayInfValue(v, mayInf) }
 	for changed := true; changed; {
 		changed = false
 		for r := range regs {
@@ -90,7 +93,7 @@ func nanFreeRegs(fn *Function) map[*Reg]bool {
 			}
 			ok := len(defs[r]) > 0
 			for _, ins := range defs[r] {
-				if !nanFreeInstr(ins, freeVal) {
+				if !nanFreeInstr(ins, freeVal, infVal) {
 					ok = false
 					break
 				}
@@ -104,11 +107,11 @@ func nanFreeRegs(fn *Function) map[*Reg]bool {
 	return free
 }
 
-// guardedRegs returns, per block, the registers proven to be numbers on entry.
-// It is a must-analysis: a register is guarded only if every path into the
-// block narrowed it with an `isNaN` test.
-func guardedRegs(fn *Function) map[*Block]map[*Reg]bool {
-	fn.BuildCFG()
+// mayInfRegs returns registers that may hold an infinity. Add/Sub/Mul of
+// infinities can produce NaN, so "not NaN" operands alone are not enough for
+// those operations. The analysis is a growing over-approximation.
+func mayInfRegs(fn *Function) map[*Reg]bool {
+	defs := map[*Reg][]Instr{}
 	regs := map[*Reg]bool{}
 	for _, b := range fn.Blocks {
 		for _, ins := range b.Instrs {
@@ -118,22 +121,123 @@ func guardedRegs(fn *Function) map[*Block]map[*Reg]bool {
 			}
 			for _, r := range def {
 				regs[r] = true
+				defs[r] = append(defs[r], ins)
+			}
+		}
+		for _, r := range TermUses(b.Term) {
+			regs[r] = true
+		}
+	}
+	inf := map[*Reg]bool{}
+	infVal := func(v Value) bool { return mayInfValue(v, inf) }
+	for changed := true; changed; {
+		changed = false
+		for r := range regs {
+			if inf[r] {
+				continue
+			}
+			for _, ins := range defs[r] {
+				if mayInfInstr(ins, infVal) {
+					inf[r] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return inf
+}
+
+func mayInfInstr(ins Instr, infVal func(Value) bool) bool {
+	switch v := ins.(type) {
+	case *Assign:
+		return infVal(v.Src)
+	case *Bin:
+		switch v.Op {
+		case Add, Sub, Mul:
+			return infVal(v.A) || infVal(v.B)
+		case Div:
+			return true // division by zero yields ±Inf
+		default:
+			return infVal(v.A) || infVal(v.B)
+		}
+	case *Un:
+		return infVal(v.A)
+	case *Cmp:
+		return false
+	case *Select:
+		return infVal(v.Then) || infVal(v.Else)
+	case *Builtin:
+		switch v.Name {
+		case "isNaN", "isNotNaN", "snan", "snanz":
+			return false
+		case "rand":
+			return false
+		case "exp", "pow", "log", "sqrt":
+			return true
+		}
+		for _, a := range v.Args {
+			if infVal(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mayInfValue(v Value, inf map[*Reg]bool) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case *Reg:
+		return inf[x]
+	case *Const:
+		if x.Raw != "" {
+			return true
+		}
+		if x.Special != "" {
+			return x.Special == "pinf" || x.Special == "ninf"
+		}
+		return isInfFloat(x.V)
+	}
+	return false
+}
+
+// guardedRegs returns, per block, the registers proven to be numbers on entry.
+// It is a must-analysis: a register is guarded only if every path into the
+// block narrowed it with an `isNaN` test.
+func guardedRegs(fn *Function) map[*Block]map[*Reg]bool {
+	fn.BuildCFG()
+	regs := map[*Reg]bool{}
+	defsIn := map[*Block]map[*Reg]bool{}
+	for _, b := range fn.Blocks {
+		defsIn[b] = map[*Reg]bool{}
+		for _, ins := range b.Instrs {
+			use, def := DefUse(ins)
+			for _, r := range use {
+				regs[r] = true
+			}
+			for _, r := range def {
+				regs[r] = true
+				defsIn[b][r] = true
 			}
 		}
 	}
 	in := map[*Block]map[*Reg]bool{}
+	out := map[*Block]map[*Reg]bool{}
 	for _, b := range fn.Blocks {
 		if b == fn.Entry {
 			in[b] = map[*Reg]bool{}
-			continue
+		} else {
+			m := make(map[*Reg]bool, len(regs))
+			for r := range regs {
+				m[r] = true
+			}
+			in[b] = m
 		}
-		m := make(map[*Reg]bool, len(regs))
-		for r := range regs {
-			m[r] = true
-		}
-		in[b] = m
+		out[b] = killRegs(in[b], defsIn[b])
 	}
-	for changed := true; changed; {
+	for changed, rounds := true, 0; changed && rounds < 64; rounds++ {
 		changed = false
 		for _, b := range fn.Blocks {
 			if b == fn.Entry {
@@ -141,8 +245,8 @@ func guardedRegs(fn *Function) map[*Block]map[*Reg]bool {
 			}
 			var next map[*Reg]bool
 			for _, p := range b.Preds {
-				c := make(map[*Reg]bool, len(in[p])+1)
-				for r := range in[p] {
+				c := make(map[*Reg]bool, len(out[p])+1)
+				for r := range out[p] {
 					c[r] = true
 				}
 				if r, ok := nanGuardReg(p, b); ok {
@@ -161,13 +265,30 @@ func guardedRegs(fn *Function) map[*Block]map[*Reg]bool {
 			if next == nil {
 				next = map[*Reg]bool{}
 			}
-			if !sameSet(next, in[b]) {
-				in[b] = next
+			no := killRegs(next, defsIn[b])
+			if !sameSet(next, in[b]) || !sameSet(no, out[b]) {
+				in[b], out[b] = next, no
 				changed = true
 			}
 		}
 	}
-	return in
+	// A guard at block entry does not survive a redefinition of the register
+	// inside the block, so only report guards for registers not defined there.
+	result := map[*Block]map[*Reg]bool{}
+	for _, b := range fn.Blocks {
+		result[b] = killRegs(in[b], defsIn[b])
+	}
+	return result
+}
+
+func killRegs(m, defs map[*Reg]bool) map[*Reg]bool {
+	out := make(map[*Reg]bool, len(m))
+	for r := range m {
+		if !defs[r] {
+			out[r] = true
+		}
+	}
+	return out
 }
 
 // nanGuardReg returns the register that p's terminator proves to be a number
@@ -181,6 +302,8 @@ func nanGuardReg(p, to *Block) (*Reg, bool) {
 	return r, ok
 }
 
+func isInfFloat(v float64) bool { return math.IsInf(v, 0) }
+
 func isNaNConst(c *Const) bool {
 	if c.Raw != "" {
 		return false
@@ -193,14 +316,18 @@ func isNaNConst(c *Const) bool {
 
 // nanFreeInstr reports whether the value defined by ins is provably not NaN,
 // assuming freeVal for its operands.
-func nanFreeInstr(ins Instr, freeVal func(Value) bool) bool {
+func nanFreeInstr(ins Instr, freeVal, infVal func(Value) bool) bool {
 	switch v := ins.(type) {
 	case *Assign:
 		return freeVal(v.Src)
 	case *Bin:
-		// 0/0 (Div) and x%0 (Mod) are NaN; the rest preserve "not NaN".
+		// 0/0 (Div) and x%0 (Mod) are NaN. Add/Sub/Mul are NaN from infinite
+		// operands (inf-inf, 0*inf), so require operands not possibly infinite.
 		if v.Op == Div || v.Op == Mod {
 			return false
+		}
+		if v.Op == Add || v.Op == Sub || v.Op == Mul {
+			return freeVal(v.A) && freeVal(v.B) && !infVal(v.A) && !infVal(v.B)
 		}
 		return freeVal(v.A) && freeVal(v.B)
 	case *Un:
@@ -227,6 +354,7 @@ func nanFreeInstr(ins Instr, freeVal func(Value) bool) bool {
 var nanUnsafeBuiltins = map[string]bool{
 	"sqrt": true, "log": true, "asin": true, "acos": true,
 	"atan2": true, "pow": true, "rand": true,
+	"sin": true, "cos": true, "tan": true,
 	"pop": true, "peek": true, "get": true, "getd": true, "ireg": true,
 	"readByIdSlot": true,
 }

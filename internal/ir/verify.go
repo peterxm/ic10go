@@ -70,6 +70,9 @@ func verifyDefinite(fn *Function) error {
 				defined[r] = true
 			}
 		}
+		for _, r := range TermDefs(b.Term) {
+			defined[r] = true
+		}
 	}
 	for _, b := range fn.Blocks {
 		for _, ins := range b.Instrs {
@@ -123,10 +126,43 @@ func indirectRegs(i Instr) []int {
 		addValue(v.Cond)
 		addValue(v.Then)
 		addValue(v.Else)
+	case *Store:
+		addValue(v.Src)
+	case *LoadSlot:
+		addValue(v.DevPtr)
+		addValue(v.Index)
+	case *StoreSlot:
+		addValue(v.DevPtr)
+		addValue(v.Index)
+		addValue(v.Src)
+	case *LoadDyn:
+		addValue(v.DevPtr)
+		addValue(v.DevID)
+		addValue(v.Logic)
+		addValue(v.Reagent)
+	case *StoreDyn:
+		addValue(v.DevPtr)
+		addValue(v.DevID)
+		addValue(v.Logic)
+		addValue(v.Src)
+	case *Builtin:
+		for _, a := range v.Args {
+			addValue(a)
+		}
+	case *Batch:
+		addValue(v.Device)
+		addValue(v.Name)
+		addValue(v.Slot)
+		addValue(v.Mode)
+		addValue(v.Src)
+	case *StoreSpecial:
+		addValue(v.Src)
 	case *LoadIndirect:
 		addPtr(v.Ptr)
 	case *StoreIndirect:
 		addPtr(v.Ptr)
+		addValue(v.Src)
+	case *StoreSpill:
 		addValue(v.Src)
 	}
 	return out

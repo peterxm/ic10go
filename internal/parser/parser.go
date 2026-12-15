@@ -435,6 +435,20 @@ func (p *parser) recoverStmt(b *ast.BlockStmt) {
 			panic(r)
 		}
 	}()
+	// Grouped const/var declarations parse to a slice of declarations; a
+	// statement list must keep all of them, not just the first.
+	switch p.cur().Kind {
+	case token.Const:
+		for _, d := range p.parseConstDecl() {
+			b.List = append(b.List, &ast.DeclStmt{NodeBase: base(d.Pos()), Decl: d})
+		}
+		return
+	case token.Var:
+		for _, d := range p.parseVarDecls() {
+			b.List = append(b.List, &ast.DeclStmt{NodeBase: base(d.Pos()), Decl: d})
+		}
+		return
+	}
 	if s := p.parseStmt(); s != nil {
 		b.List = append(b.List, s)
 	}
