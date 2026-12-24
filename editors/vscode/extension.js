@@ -15,6 +15,131 @@ const { Bench } = require('./bench');
 // enum/logic-type tables). Older servers are reported after initialize.
 const MIN_SERVER_VERSION = '0.8.32';
 
+// Settings that change what ic10c compiles, so the language server has to be
+// restarted (and diagnostics re-published) when any of them change.
+const COMPILE_CONFIG_KEYS = [
+    'serverPath',
+    'noCheck',
+    'stableIns',
+    'autoTable',
+    'jumpTable',
+    'relJump',
+    'legacyById',
+    'fast',
+    'unsafe',
+    'dataLayout',
+    'dataAccess',
+    'maxLines',
+    'maxBytes',
+    'maxLine',
+    'dynamicStack',
+    'userStack',
+    'redundantDeviceWrites',
+    'mergeRenamedTails',
+    'extractSetup',
+    'libDirs',
+    'modPacks',
+];
+
+// dataLoaders returns the one-time loader chunks of a build result's data
+// block (or a chip's data block). `loaders` is authoritative when present;
+// single-chunk builds use `loader`.
+function dataLoaders(data) {
+    if (!data) return [];
+    if (Array.isArray(data.loaders) && data.loaders.some((l) => typeof l === 'string' && l.trim())) {
+        return data.loaders.filter((l) => typeof l === 'string' && l.trim());
+    }
+    if (typeof data.loader === 'string' && data.loader.trim()) return [data.loader];
+    return [];
+}
+
+// chipDataFor builds one chip's data block for a multi-chip build, keeping
+// the chip's loader/loaders/setup and the top-level access/layout. Future
+// compilers may attach a per-chip `data` block; its fields take precedence.
+function chipDataFor(chip, result) {
+    const top = (result && result.data) || {};
+    const own = (chip && chip.data) || {};
+    const data = Object.assign({}, top, own);
+    delete data.loader;
+    delete data.loaders;
+    delete data.setup;
+    delete data.needed;
+    const loader = own.loader !== undefined ? own.loader : chip && chip.loader;
+    const loaders = own.loaders !== undefined ? own.loaders : chip && chip.loaders;
+    const setup = own.setup !== undefined ? own.setup : chip && chip.setup;
+    const needed = own.needed !== undefined ? !!own.needed : !!(loader || (loaders && loaders.length));
+    if (loader !== undefined) data.loader = loader;
+    if (loaders !== undefined) data.loaders = loaders;
+    if (setup !== undefined) data.setup = setup;
+    data.needed = needed;
+    if (!data.access && top.access) data.access = top.access;
+    if (!data.layout && top.layout) data.layout = top.layout;
+    return data;
+}
+
+// workspaceEditFromLSP translates an LSP WorkspaceEdit (both `changes` and
+// `documentChanges`, including create/rename/delete resource operations) into
+// a vscode.WorkspaceEdit.
+function workspaceEditFromLSP(lspEdit) {
+    const edit = new vscode.WorkspaceEdit();
+    if (!lspEdit) return edit;
+    const changes = lspEdit.changes || {};
+    for (const [uri, edits] of Object.entries(changes)) {
+        for (const e of edits || []) {
+            edit.replace(vscode.Uri.parse(uri), toRange(e.range), e.newText);
+        }
+    }
+    for (const ch of lspEdit.documentChanges || []) {
+        if (!ch) continue;
+        const opts = ch.options || {};
+        if (ch.kind === 'create' && ch.uri) {
+            const options = {};
+            if (opts.overwrite !== undefined) options.overwrite = !!opts.overwrite;
+            if (opts.ignoreIfExists !== undefined) options.ignoreIfExists = !!opts.ignoreIfExists;
+            edit.createFile(vscode.Uri.parse(ch.uri), options);
+        } else if (ch.kind === 'rename' && ch.oldUri && ch.newUri) {
+            const options = {};
+            if (opts.overwrite !== undefined) options.overwrite = !!opts.overwrite;
+            if (opts.ignoreIfExists !== undefined) options.ignoreIfExists = !!opts.ignoreIfExists;
+            edit.renameFile(vscode.Uri.parse(ch.oldUri), vscode.Uri.parse(ch.newUri), options);
+        } else if (ch.kind === 'delete' && ch.uri) {
+            const options = {};
+            if (opts.recursive !== undefined) options.recursive = !!opts.recursive;
+            if (opts.ignoreIfNotExists !== undefined) options.ignoreIfNotExists = !!opts.ignoreIfNotExists;
+            edit.deleteFile(vscode.Uri.parse(ch.uri), options);
+        } else if (ch.textDocument && ch.textDocument.uri && Array.isArray(ch.edits)) {
+            for (const e of ch.edits) {
+                edit.replace(vscode.Uri.parse(ch.textDocument.uri), toRange(e.range), e.newText);
+            }
+        }
+    }
+    return edit;
+}
+
+// signatureHelpFromLSP maps an LSP SignatureHelp response (including
+// ParameterInformation labels) into a vscode.SignatureHelp.
+function signatureHelpFromLSP(res) {
+    if (!res || !res.signatures) return undefined;
+    const help = new vscode.SignatureHelp();
+    help.signatures = res.signatures.map((s) => {
+        const info = new vscode.SignatureInformation(s.label, s.documentation || undefined);
+        if (Array.isArray(s.parameters)) {
+            info.parameters = s.parameters.map((p) => {
+                if (p && typeof p === 'object') {
+                    return new vscode.ParameterInformation(p.label, p.documentation);
+                }
+                return new vscode.ParameterInformation(p);
+            });
+        } else {
+            info.parameters = [];
+        }
+        return info;
+    });
+    help.activeSignature = res.activeSignature !== undefined ? res.activeSignature : 0;
+    help.activeParameter = res.activeParameter !== undefined ? res.activeParameter : 0;
+    return help;
+}
+
 /** @type {LspClient|undefined} */
 let client;
 
@@ -81,10 +206,12 @@ function deactivate() {
 class LspClient {
     constructor() {
         this.proc = undefined;
+        this.generation = 0;
         this.buffer = Buffer.alloc(0);
         this.nextId = 1;
         this.pending = new Map();
         this.initialized = false;
+        this.semanticTokensProvider = undefined;
         // Version of the running server we already auto-restarted from, so a
         // rebuilt ic10c binary is picked up at most once per stale version.
         this.autoRestartedFrom = '';
@@ -110,29 +237,28 @@ class LspClient {
         this.disposables.push(
             vscode.workspace.onDidCloseTextDocument((d) => this.onClose(d))
         );
-        // noCheck is applied when the server is spawned (via IC10C_NO_CHECK),
-        // so a change to it needs a restart. The build/run flags are read live.
+        // Any setting that changes compilation needs a restart so editor
+        // diagnostics match compile/upload output (and server-side imports /
+        // option tables are re-read).
         this.disposables.push(
             vscode.workspace.onDidChangeConfiguration((e) => {
                 if (!e.affectsConfiguration) return;
-                if (
-                    e.affectsConfiguration('icg.noCheck') ||
-                    e.affectsConfiguration('icg.dynamicStack') ||
-                    e.affectsConfiguration('icg.userStack') ||
-                    e.affectsConfiguration('icg.redundantDeviceWrites') ||
-                    e.affectsConfiguration('icg.mergeRenamedTails') ||
-                    e.affectsConfiguration('icg.libDirs') ||
-                    e.affectsConfiguration('icg.modPacks')
-                ) {
+                if (COMPILE_CONFIG_KEYS.some((k) => e.affectsConfiguration('icg.' + k))) {
                     this.restart();
                 }
             })
         );
         this.disposables.push(
-            vscode.languages.registerCompletionItemProvider(['icg', 'ic10'], {
-                provideCompletionItems: (doc, pos) => this.completion(doc, pos),
-                resolveCompletionItem: (item) => this.resolveCompletion(item),
-            })
+            vscode.languages.registerCompletionItemProvider(
+                ['icg', 'ic10'],
+                {
+                    provideCompletionItems: (doc, pos) => this.completion(doc, pos),
+                    resolveCompletionItem: (item) => this.resolveCompletion(item),
+                },
+                '.',
+                '"',
+                '/'
+            )
         );
         this.disposables.push(
             vscode.languages.registerDocumentFormattingEditProvider(['icg', 'ic10'], {
@@ -229,27 +355,44 @@ class LspClient {
     start() {
         const serverPath = this.resolveServer();
         this.output.appendLine(`starting language server: ${serverPath}`);
+        const gen = ++this.generation;
 
+        let proc;
         try {
             const env = Object.assign({}, process.env);
             if (this.config().noCheck) env.IC10C_NO_CHECK = '1';
             this.applyStackEnv(env);
-            this.proc = cp.spawn(serverPath, ['lsp'], { stdio: ['pipe', 'pipe', 'pipe'], env });
+            proc = cp.spawn(serverPath, ['lsp'], { stdio: ['pipe', 'pipe', 'pipe'], env });
         } catch (err) {
             this.reportMissingServer(err);
             return;
         }
+        this.proc = proc;
+        this.procGeneration = gen;
+        this.buffer = Buffer.alloc(0);
+        this.initialized = false;
 
-        this.proc.on('error', (err) => this.reportMissingServer(err));
-        this.proc.stdout.on('data', (d) => this.onData(d));
-        this.proc.stderr.on('data', (d) => this.output.append(d.toString()));
-        this.proc.on('exit', (code) => {
+        // Every handler checks its generation so a late exit/data event from a
+        // killed server can never clear or feed the replacement server.
+        proc.on('error', (err) => {
+            if (gen === this.generation) this.reportMissingServer(err);
+        });
+        proc.stdout.on('data', (d) => {
+            if (gen === this.generation) this.onData(d);
+        });
+        proc.stderr.on('data', (d) => {
+            if (gen === this.generation) this.output.append(d.toString());
+        });
+        proc.on('exit', (code) => {
+            if (gen !== this.generation) {
+                this.output.appendLine(`old language server exited (code ${code})`);
+                return;
+            }
             this.output.appendLine(`language server exited (code ${code})`);
-            this.proc = undefined;
+            if (this.proc === proc) this.proc = undefined;
             this.initialized = false;
             // Do not leave the UI waiting on requests that will never be answered.
-            for (const [, p] of this.pending) p.reject(new Error('language server exited'));
-            this.pending.clear();
+            this.rejectPending(gen, new Error('language server exited'));
         });
 
         const folder = (vscode.workspace.workspaceFolders || [])[0];
@@ -258,10 +401,7 @@ class LspClient {
             rootUri: folder ? folder.uri.toString() : null,
             workspaceFolders: folder ? [{ uri: folder.uri.toString(), name: folder.name }] : null,
             locale: vscode.env.language,
-            initializationOptions: {
-                libDirs: this.resolvedLibDirs(),
-                modPacks: this.resolvedModPacks(),
-            },
+            initializationOptions: this.initializationOptions(),
             capabilities: {
                 textDocument: {
                     completion: {
@@ -274,6 +414,7 @@ class LspClient {
             },
         })
             .then((result) => {
+                if (gen !== this.generation || this.proc !== proc) return;
                 this.initialized = true;
                 this.notify('initialized', {});
                 this.registerSemanticTokens(result);
@@ -284,7 +425,9 @@ class LspClient {
                     if (doc.languageId === 'icg') this.sendDidOpen(doc);
                 }
             })
-            .catch((err) => this.output.appendLine(`initialize failed: ${err.message}`));
+            .catch((err) => {
+                if (gen === this.generation) this.output.appendLine(`initialize failed: ${err.message}`);
+            });
     }
 
     // ensureCurrentBinary restarts the server when the ic10c binary on disk is
@@ -323,14 +466,62 @@ class LspClient {
     }
 
     restart() {
-        if (this.proc) {
-            this.proc.kill();
-            this.proc = undefined;
-        }
+        const old = this.proc;
+        // Invalidate the old generation before stopping it, so its exit/data
+        // callbacks cannot touch the new server.
+        this.generation++;
+        this.proc = undefined;
         this.initialized = false;
         this.buffer = Buffer.alloc(0);
+        this.rejectPending(undefined, new Error('language server restarted'));
+        this.disposeSemanticTokens();
         this.diags.clear();
+        if (old) this.stopProc(old);
         this.start();
+    }
+
+    // stopProc asks the old server to shut down, then kills it if it lingers.
+    stopProc(proc) {
+        try {
+            if (proc.stdin && proc.stdin.writable) {
+                const shutdown = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'shutdown' }), 'utf8');
+                const exit = Buffer.from(JSON.stringify({ jsonrpc: '2.0', method: 'exit' }), 'utf8');
+                proc.stdin.write(`Content-Length: ${shutdown.length}\r\n\r\n`);
+                proc.stdin.write(shutdown);
+                proc.stdin.write(`Content-Length: ${exit.length}\r\n\r\n`);
+                proc.stdin.write(exit);
+                if (typeof proc.stdin.end === 'function') proc.stdin.end();
+            }
+        } catch (err) {
+            // ignore a already-closed pipe
+        }
+        const timer = setTimeout(() => {
+            try {
+                proc.kill();
+            } catch (err) {
+                // ignore
+            }
+        }, 100);
+        if (timer.unref) timer.unref();
+    }
+
+    // rejectPending rejects requests of one generation (or all when gen is
+    // undefined), leaving requests issued by a newer server alone.
+    rejectPending(gen, err) {
+        for (const [id, p] of this.pending) {
+            if (gen !== undefined && p.generation !== gen) continue;
+            this.pending.delete(id);
+            p.reject(err);
+        }
+    }
+
+    // initializationOptions forwards every compile-affecting setting to ic10c
+    // lsp, so its diagnostics match compile/upload.
+    initializationOptions() {
+        return Object.assign({}, this.config(), {
+            libDirs: this.resolvedLibDirs(),
+            modPacks: this.resolvedModPacks(),
+        });
     }
 
     resolveServer() {
@@ -389,6 +580,26 @@ class LspClient {
         };
     }
 
+    // userStackIsCustom reports whether icg.userStack was changed from its
+    // schema default. The default (128) must not be forwarded: it would mask a
+    // file's `// icg: dynamic-stack` pragma.
+    userStackIsCustom(value) {
+        if (!(value > 0)) return false;
+        const c = vscode.workspace.getConfiguration('icg');
+        const info = c && typeof c.inspect === 'function' ? c.inspect('userStack') : undefined;
+        const def = info ? info.defaultValue : undefined;
+        return def === undefined ? true : value !== def;
+    }
+
+    // applyLimitFlags appends explicit --max-* flags (commands that accept
+    // them also have IC10C_MAX_* in the environment).
+    appendLimitFlags(args, cfg) {
+        if (cfg.maxLines > 0) args.push('--max-lines', String(cfg.maxLines));
+        if (cfg.maxBytes > 0) args.push('--max-bytes', String(cfg.maxBytes));
+        if (cfg.maxLine > 0) args.push('--max-line', String(cfg.maxLine));
+        return args;
+    }
+
     // applyStackEnv passes the stack settings to ic10c through the environment,
     // so the LSP and every CLI invocation use the same user-stack boundary.
     applyStackEnv(env) {
@@ -397,9 +608,7 @@ class LspClient {
         // Only export a user stack size the user actually changed. The schema
         // default (128) must not leak into ic10c's environment: it would mask a
         // file's `// icg: dynamic-stack` pragma.
-        const usDefault = vscode.workspace.getConfiguration('icg').inspect('userStack');
-        const defaultUserStack = usDefault ? usDefault.defaultValue : undefined;
-        if (cfg.userStack && cfg.userStack > 0 && cfg.userStack !== defaultUserStack) {
+        if (this.userStackIsCustom(cfg.userStack)) {
             env.IC10C_USER_STACK = String(cfg.userStack);
         }
         if (cfg.redundantDeviceWrites === true) env.IC10C_REDUNDANT_DEVICE_WRITES = '1';
@@ -410,7 +619,8 @@ class LspClient {
         if (cfg.maxLine > 0) env.IC10C_MAX_LINE = String(cfg.maxLine);
     }
 
-    // buildFlags returns the shared ic10c build/run options from the settings.
+    // buildFlags returns every ic10c build option from the settings. The same
+    // values are also forwarded to the LSP via initializationOptions.
     buildFlags(cfg) {
         const flags = [];
         if (cfg.stableIns) flags.push('--stable-ins');
@@ -422,8 +632,52 @@ class LspClient {
         if (cfg.unsafe) flags.push('--unsafe');
         if (cfg.dataLayout && cfg.dataLayout !== 'top') flags.push('--data-layout', cfg.dataLayout);
         if (cfg.dataAccess && cfg.dataAccess !== 'get') flags.push('--data-access', cfg.dataAccess);
+        if (cfg.dynamicStack) flags.push('--dynamic-stack');
+        if (this.userStackIsCustom(cfg.userStack)) flags.push('--user-stack', String(cfg.userStack));
+        if (cfg.redundantDeviceWrites) flags.push('--redundant-device-writes');
+        if (cfg.mergeRenamedTails) flags.push('--merge-renamed-tails');
+        if (cfg.extractSetup) flags.push('--extract-setup');
+        this.appendLimitFlags(flags, cfg);
         flags.push(...this.libArgs());
         return flags;
+    }
+
+    // tickFlags returns the options `ic10c tick` accepts (the remaining
+    // compiler switches reach it through IC10C_* environment variables).
+    tickFlags(cfg) {
+        const flags = [];
+        if (cfg.dataLayout && cfg.dataLayout !== 'top') flags.push('--data-layout', cfg.dataLayout);
+        if (cfg.unsafe) flags.push('--unsafe');
+        if (cfg.autoTable) flags.push('--auto-table');
+        this.appendLimitFlags(flags, cfg);
+        flags.push(...this.libArgs());
+        return flags;
+    }
+
+    // graphFlags returns the options `ic10c graph` accepts.
+    graphFlags(cfg) {
+        const flags = [];
+        if (cfg.dataLayout && cfg.dataLayout !== 'top') flags.push('--data-layout', cfg.dataLayout);
+        if (cfg.unsafe) flags.push('--unsafe');
+        if (cfg.autoTable) flags.push('--auto-table');
+        flags.push(...this.libArgs());
+        return flags;
+    }
+
+    // runFlags returns the options `ic10c run` accepts (without the input
+    // path; callers append the temp file).
+    runFlags(cfg) {
+        const args = ['run'];
+        if (cfg.stableIns) args.push('--stable-ins');
+        if (cfg.extractSetup) args.push('--extract-setup');
+        if (cfg.runSteps && cfg.runSteps > 0) args.push('--steps', String(cfg.runSteps));
+        if (cfg.runTrace) args.push('--trace');
+        for (const s of cfg.runSet || []) {
+            if (s) args.push('--set', s);
+        }
+        this.appendLimitFlags(args, cfg);
+        args.push(...this.libArgs());
+        return args;
     }
 
     // libArgs returns the `--lib DIR` flags for the configured import dirs.
@@ -591,11 +845,7 @@ class LspClient {
                     code: pick.chip.code,
                     stats: pick.chip.stats,
                     limits: result.limits,
-                    data: {
-                        needed: !!pick.chip.loader,
-                        loader: pick.chip.loader,
-                        setup: pick.chip.setup,
-                    },
+                    data: chipDataFor(pick.chip, result),
                 };
             }
 
@@ -616,12 +866,7 @@ class LspClient {
             this.output.appendLine(`=== ${path.basename(doc.fileName)} ===\n${budget}`);
 
             const data = chosen.data || {};
-            const loaders =
-                data.loaders && data.loaders.length
-                    ? data.loaders
-                    : data.loader && data.loader.trim()
-                      ? [data.loader]
-                      : [];
+            const loaders = dataLoaders(data);
             const copyRuntime = t('Copy runtime code', '复制运行代码');
             const copyRuntimeNow = async () => {
                 await vscode.env.clipboard.writeText(chosen.code);
@@ -657,15 +902,7 @@ class LspClient {
         const doc = this.activeICG();
         if (!doc) return;
         await this.withTempFile(doc, async (tmp) => {
-            const args = ['run'];
-            if (this.config().stableIns) args.push('--stable-ins');
-            const steps = this.config().runSteps;
-            if (steps && steps > 0) args.push('--steps', String(steps));
-            if (this.config().runTrace) args.push('--trace');
-            for (const s of this.config().runSet || []) {
-                if (s) args.push('--set', s);
-            }
-            args.push(...this.libArgs());
+            const args = this.runFlags(this.config());
             args.push(tmp);
             const res = await this.execCli(args);
             this.output.appendLine(`=== run: ${path.basename(doc.fileName)} ===\n${res.stdout}${res.stderr}`);
@@ -725,7 +962,7 @@ class LspClient {
         const doc = this.activeICG();
         if (!doc) return;
         await this.withTempFile(doc, async (tmp) => {
-            const res = await this.execCli(['graph', ...this.libArgs(), tmp]);
+            const res = await this.execCli(['graph', ...this.graphFlags(this.config()), tmp]);
             if (res.code !== 0) {
                 this.output.appendLine(`=== graph failed ===\n${res.stderr}`);
                 this.output.show(true);
@@ -798,7 +1035,7 @@ class LspClient {
         const doc = editor.document;
         const ext = id === 'ic10' ? '.ic10' : '.icg';
         await this.withTempFile(doc, async (tmp) => {
-            const res = await this.execCli(['tick', '--json', ...this.libArgs(), tmp]);
+            const res = await this.execCli(['tick', '--json', ...this.tickFlags(this.config()), tmp]);
             const reports = this.parseJSONStream(res.stdout);
             if (reports.length === 0) {
                 this.output.appendLine(`=== tick failed ===\n${res.stderr || res.stdout}`);
@@ -1006,7 +1243,7 @@ class LspClient {
         const panel = this.tickPanel;
         const ext = doc.languageId === 'ic10' ? '.ic10' : '.icg';
         await this.withTempFile(doc, async (tmp) => {
-            const res = await this.execCli(['tick', '--json', ...this.libArgs(), tmp]);
+            const res = await this.execCli(['tick', '--json', ...this.tickFlags(this.config()), tmp]);
             if (panel !== this.tickPanel) return; // closed while running
             const reports = this.parseJSONStream(res.stdout);
             const name = doc.uri && doc.uri.scheme === 'file' ? path.basename(doc.fileName || '') : '';
@@ -1221,7 +1458,7 @@ class LspClient {
 
     reportMissingServer(err) {
         this.output.appendLine(`cannot start ic10c: ${err.message}`);
-        this.output.appendLine('searched: icg.serverPath, workspace folders, parent directories, ~/go/bin, $GOPATH/bin, PATH');
+        this.output.appendLine('searched: icg.serverPath, workspace folders and parent directories, $GOPATH/bin, ~/go/bin, ~/.local/bin, ~/bin, /usr/local/bin, PATH');
         vscode.window
             .showWarningMessage(
                 t(
@@ -1447,17 +1684,27 @@ class LspClient {
         const provider = caps.semanticTokensProvider || {};
         const legend = provider.legend || { tokenTypes: [], tokenModifiers: [] };
         if (!legend.tokenTypes || legend.tokenTypes.length === 0) return;
+        this.disposeSemanticTokens();
         const legendObj = new vscode.SemanticTokensLegend(legend.tokenTypes, legend.tokenModifiers);
-        this.disposables.push(
-            vscode.languages.registerDocumentSemanticTokensProvider(
-                'icg',
-                {
-                    provideDocumentSemanticTokens: (doc) => this.semanticTokens(doc),
-                    provideDocumentRangeSemanticTokens: (doc, range) => this.semanticTokensRange(doc, range),
-                },
-                legendObj
-            )
+        this.semanticTokensProvider = vscode.languages.registerDocumentSemanticTokensProvider(
+            'icg',
+            {
+                provideDocumentSemanticTokens: (doc) => this.semanticTokens(doc),
+                provideDocumentRangeSemanticTokens: (doc, range) => this.semanticTokensRange(doc, range),
+            },
+            legendObj
         );
+    }
+
+    disposeSemanticTokens() {
+        if (this.semanticTokensProvider) {
+            try {
+                this.semanticTokensProvider.dispose();
+            } catch (err) {
+                // ignore
+            }
+            this.semanticTokensProvider = undefined;
+        }
     }
 
     async semanticTokens(doc) {
@@ -1632,12 +1879,7 @@ class LspClient {
                 textDocument: { uri: doc.uri.toString() },
                 position: { line: pos.line, character: pos.character },
             });
-            if (!res || !res.signatures) return undefined;
-            const help = new vscode.SignatureHelp();
-            help.signatures = res.signatures.map((s) => new vscode.SignatureInformation(s.label));
-            help.activeSignature = res.activeSignature || 0;
-            help.activeParameter = res.activeParameter || 0;
-            return help;
+            return signatureHelpFromLSP(res);
         } catch (err) {
             return undefined;
         }
@@ -1659,14 +1901,7 @@ class LspClient {
             return (res || []).map((a) => {
                 const action = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
                 action.isPreferred = !!a.isPreferred;
-                const edit = new vscode.WorkspaceEdit();
-                const changes = (a.edit && a.edit.changes) || {};
-                for (const [uri, edits] of Object.entries(changes)) {
-                    for (const e of edits) {
-                        edit.replace(vscode.Uri.parse(uri), toRange(e.range), e.newText);
-                    }
-                }
-                action.edit = edit;
+                action.edit = workspaceEditFromLSP(a.edit);
                 return action;
             });
         } catch (err) {
@@ -1726,6 +1961,7 @@ class LspClient {
         // Make sure the server has the latest edits before it answers.
         this.flushChanges();
         const id = this.nextId++;
+        const gen = this.generation;
         return new Promise((resolve, reject) => {
             // A hung or crashed server must not leave callers waiting forever.
             const timer = setTimeout(() => {
@@ -1733,6 +1969,7 @@ class LspClient {
                 reject(new Error('language server request timed out: ' + method));
             }, 15000);
             this.pending.set(id, {
+                generation: gen,
                 resolve: (v) => {
                     clearTimeout(timer);
                     resolve(v);
@@ -1927,8 +2164,9 @@ class LspClient {
                 const where = lp.source ? `src L${lp.source}` : `line ${lp.header}`;
                 const trips = lp.trips > 0 ? `${lp.trips}` : '?';
                 const spans = lp.spans ? t(' [spans ticks]', '（跨 tick）') : '';
-                tips.push(t(`loop ${where}: ${body} instructions x ${trips} iterations (best..worst per iteration)${spans}`,
-                    `循环 ${where}：每圈 ${body} 条 × ${trips} 次（最快..最慢）${spans}`));
+                const chip = lp.chip ? t(`[chip ${lp.chip}] `, `[芯片 ${lp.chip}] `) : '';
+                tips.push(t(`loop ${chip}${where}: ${body} instructions x ${trips} iterations (best..worst per iteration)${spans}`,
+                    `循环 ${chip}${where}：每圈 ${body} 条 × ${trips} 次（最快..最慢）${spans}`));
             }
         }
         if (p.stackUnbounded) tips.push(t('push depth is unbounded', 'push 深度无界'));
@@ -1981,12 +2219,30 @@ class LspClient {
     }
 
     dispose() {
-        if (this.proc) this.proc.kill();
+        this.generation++;
+        const proc = this.proc;
+        this.proc = undefined;
+        this.initialized = false;
+        this.rejectPending(undefined, new Error('extension disposed'));
+        this.disposeSemanticTokens();
+        if (proc) this.stopProc(proc);
         for (const d of this.disposables) d.dispose();
     }
 }
 
-module.exports = { activate, deactivate };
+module.exports = {
+    activate,
+    deactivate,
+    _test: {
+        LspClient,
+        workspaceEditFromLSP,
+        signatureHelpFromLSP,
+        dataLoaders,
+        chipDataFor,
+        findUp,
+        commonServerPaths,
+    },
+};
 
 // parseVersion extracts major.minor.patch from a version string like "0.6.4"
 // or "0.6.4+abc1234". Returns undefined when it cannot be parsed.
@@ -2011,10 +2267,11 @@ function versionLess(a, b) {
     return false;
 }
 
-// findUp looks for an ic10c binary in start and its parent directories.
+// findUp looks for an ic10c binary in start and all of its parent directories
+// up to the filesystem root.
 function findUp(start) {
     let dir = start;
-    for (let i = 0; i < 8; i++) {
+    for (;;) {
         for (const name of ['ic10c', 'ic10c.exe']) {
             const p = path.join(dir, name);
             if (fs.existsSync(p)) return p;
@@ -2032,6 +2289,7 @@ function commonServerPaths() {
     const paths = [];
     if (process.env.GOPATH) paths.push(path.join(process.env.GOPATH, 'bin', 'ic10c'));
     paths.push(path.join(home, 'go', 'bin', 'ic10c'));
+    paths.push(path.join(home, '.local', 'bin', 'ic10c'));
     paths.push(path.join(home, 'bin', 'ic10c'));
     paths.push('/usr/local/bin/ic10c');
     return paths;

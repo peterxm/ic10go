@@ -380,6 +380,29 @@ type ChipResult struct {
 	// uses for it, used to wire a multi-chip VM run. Nil when the chip uses no
 	// bus.
 	BusAccess map[string][]string
+	// Data describes this chip's data segment and one-time loader.
+	Data DataSegment
+}
+
+// chipDataSegment builds the per-chip DataSegment description from the checked
+// chip and its generated loader chunks.
+func chipDataSegment(info *sema.Info, loader string, loaders []string, setup bool, opts Options) DataSegment {
+	d := DataSegment{Access: accessName(opts), Layout: layoutName(opts)}
+	if loader != "" {
+		d.Needed = true
+		d.Setup = setup
+		d.Loader = loader
+		if len(loaders) > 1 {
+			d.Loaders = loaders
+		}
+	}
+	if info != nil && info.DataSize > 0 && info.Sentinel >= 0 {
+		d.Needed = true
+		d.Sentinel = info.Sentinel
+		d.Start = info.Sentinel
+		d.End = info.Sentinel + info.DataSize - 1
+	}
+	return d
 }
 
 // Result is a compiled program: the runtime code plus an optional one-time
@@ -533,8 +556,12 @@ func compileResult(name string, src []byte, opts Options) (Result, *diag.Bag, er
 			return Result{}, diags, derr
 		}
 		res.Loader = dl + res.Loader
-		res.Loaders = SplitLoaderLines(res.Loader, opts.editorLimits().Lines)
-		res.Chips = []ChipResult{{Code: res.Code, LineMap: res.LineMap, Vars: res.Vars, Loader: res.Loader, Loaders: res.Loaders, Setup: res.Setup, BusAccess: chipBusAccess(chipAccess, "")}}
+		loaders, lerr := SplitLoaderWithLimits(res.Loader, opts.editorLimits())
+		if lerr != nil {
+			return Result{}, diags, lerr
+		}
+		res.Loaders = loaders
+		res.Chips = []ChipResult{{Code: res.Code, LineMap: res.LineMap, Vars: res.Vars, Loader: res.Loader, Loaders: res.Loaders, Setup: res.Setup, BusAccess: chipBusAccess(chipAccess, ""), Data: chipDataSegment(info, res.Loader, res.Loaders, res.Setup, opts)}}
 		return res, diags, nil
 	}
 
@@ -579,7 +606,14 @@ func compileResult(name string, src []byte, opts Options) (Result, *diag.Bag, er
 			continue
 		}
 		loader := dl + res.Loader
-		results = append(results, ChipResult{Name: ch.Name.Name, Code: res.Code, LineMap: res.LineMap, Vars: res.Vars, Loader: loader, Loaders: SplitLoaderLines(loader, opts.editorLimits().Lines), Setup: res.Setup, BusAccess: chipBusAccess(chipAccess, ch.Name.Name)})
+		loaders, lerr := SplitLoaderWithLimits(loader, opts.editorLimits())
+		if lerr != nil {
+			if firstErr == nil {
+				firstErr = lerr
+			}
+			continue
+		}
+		results = append(results, ChipResult{Name: ch.Name.Name, Code: res.Code, LineMap: res.LineMap, Vars: res.Vars, Loader: loader, Loaders: loaders, Setup: res.Setup, BusAccess: chipBusAccess(chipAccess, ch.Name.Name), Data: chipDataSegment(info, loader, loaders, res.Setup, opts)})
 	}
 	checkBusUse(common, busUses, diags)
 	if diags.HasErrors() {

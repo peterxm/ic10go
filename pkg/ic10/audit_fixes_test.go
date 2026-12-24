@@ -382,3 +382,32 @@ func main() {
 		t.Fatalf("Size reports %d lines, build has %d:\n%s", rep.Total, want, code)
 	}
 }
+
+// TestAuditMem2RegReadBeforeWriteInit preloads every register with a stale value
+// (registers persist in the game) while the chip stack starts zero. A promoted
+// stack slot read before its first write must still observe 0.
+func TestAuditMem2RegReadBeforeWriteInit(t *testing.T) {
+	src := `func main() {
+		x := db.stack[0]
+		if d1.Setting > 0 {
+			db.stack[0] = 5
+		}
+		d0.Setting = x
+		for { yield(); d2.Setting = db.stack[0] }
+	}`
+	m := runProgramOpts(t, src, ic10.Options{}, 50, func(m *vm.Machine) {
+		for i := range m.Regs {
+			m.Regs[i] = 77 // stale register contents across programs/ticks
+		}
+		for i := range m.Stack {
+			m.Stack[i] = 0 // the persistent stack starts zero
+		}
+		m.Set("d1", "Setting", 1)
+	})
+	if got := m.Get("d0", "Setting"); got != 0 {
+		t.Fatalf("read-before-write promoted slot = %v, want 0 (stale register leaked)", got)
+	}
+	if got := m.Get("d2", "Setting"); got != 5 {
+		t.Fatalf("promoted slot after write = %v, want 5", got)
+	}
+}

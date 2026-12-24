@@ -150,10 +150,10 @@ func (c *typeChecker) checkFunc(fi *FuncInfo) {
 	c.popScope()
 
 	if d.Result != "" && !terminates(d.Body) {
-		c.diags.Warnf(d.Name.Pos(), "missing return at end of %q", d.Name.Name)
+		c.diags.Errorf(d.Name.Pos(), "missing return at end of %q", d.Name.Name)
 	}
 	if len(d.Results) > 0 && !terminates(d.Body) {
-		c.diags.Warnf(d.Name.Pos(), "missing return at end of %q", d.Name.Name)
+		c.diags.Errorf(d.Name.Pos(), "missing return at end of %q", d.Name.Name)
 	}
 }
 

@@ -196,15 +196,17 @@ func cmdTestbench(args []string) int {
 	case "stackids":
 		return benchStackIDs(addr, chip, rest, asJSON)
 	case "step":
-		n := 1
-		if len(rest) > 0 {
-			n, _ = strconv.Atoi(rest[0])
+		n, err := parseCountArg(rest, 1, "step count")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ic10c:", err)
+			return 2
 		}
 		return benchStep(addr, chip, n, asJSON)
 	case "trace":
-		n := 1
-		if len(rest) > 0 {
-			n, _ = strconv.Atoi(rest[0])
+		n, err := parseCountArg(rest, 1, "trace count")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ic10c:", err)
+			return 2
 		}
 		return benchTrace(addr, chip, n, asJSON)
 	case "ports":
@@ -220,7 +222,12 @@ func cmdTestbench(args []string) int {
 	case "pause":
 		return benchPause(addr, rest, asJSON)
 	case "runto":
-		return benchRunTo(addr, chip, rest, asJSON)
+		line, max, err := parseRunToArgs(rest)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ic10c:", err)
+			return 2
+		}
+		return benchRunTo(addr, chip, line, max, asJSON)
 	case "setreg":
 		return benchSetReg(addr, chip, rest, asJSON)
 	case "run":
@@ -871,38 +878,84 @@ func printChipLocation(ch testbench.Chip) {
 	}
 }
 
-// benchRunTo steps instruction by instruction until the chip reaches a line
-// (`--line N`), so "run to cursor" is a single round trip. `--max N` caps how
-// many instructions run (default 20000).
-func benchRunTo(addr string, chip any, rest []string, asJSON bool) int {
-	line, max := -1, 20000
+// parseCountArg parses an optional non-negative integer count argument (used by
+// step/trace); a non-numeric value is an error, never silently 0.
+func parseCountArg(rest []string, def int, what string) (int, error) {
+	if len(rest) == 0 {
+		return def, nil
+	}
+	n, err := strconv.Atoi(rest[0])
+	if err != nil {
+		return 0, fmt.Errorf("bad %s %q (want an integer)", what, rest[0])
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("%s must be >= 0 (got %d)", what, n)
+	}
+	return n, nil
+}
+
+// parseRunToArgs parses `runto`'s `--line N` (or positional N) and optional
+// `--max N`. Numeric parse errors fail loudly rather than becoming 0.
+func parseRunToArgs(rest []string) (line, max int, err error) {
+	line, max = -1, 20000
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
 		case "--line":
-			if i+1 < len(rest) {
-				i++
-				line, _ = strconv.Atoi(rest[i])
+			if i+1 >= len(rest) {
+				return line, max, fmt.Errorf("--line needs an integer")
 			}
+			i++
+			n, e := strconv.Atoi(rest[i])
+			if e != nil {
+				return line, max, fmt.Errorf("bad --line %q (want an integer)", rest[i])
+			}
+			line = n
 		case "--max":
-			if i+1 < len(rest) {
-				i++
-				max, _ = strconv.Atoi(rest[i])
+			if i+1 >= len(rest) {
+				return line, max, fmt.Errorf("--max needs an integer")
 			}
+			i++
+			n, e := strconv.Atoi(rest[i])
+			if e != nil {
+				return line, max, fmt.Errorf("bad --max %q (want an integer)", rest[i])
+			}
+			if n < 1 {
+				return line, max, fmt.Errorf("--max must be >= 1 (got %d)", n)
+			}
+			max = n
 		default:
-			if n, err := strconv.Atoi(rest[i]); err == nil {
-				line = n
+			if strings.HasPrefix(rest[i], "-") {
+				return line, max, fmt.Errorf("unknown runto flag %q", rest[i])
 			}
+			n, e := strconv.Atoi(rest[i])
+			if e != nil {
+				return line, max, fmt.Errorf("bad line %q (want an integer)", rest[i])
+			}
+			line = n
 		}
 	}
 	if line < 0 {
-		fmt.Fprintln(os.Stderr, "ic10c: usage: ic10c testbench runto --line N [--max N]")
-		return 2
+		return line, max, fmt.Errorf("usage: ic10c testbench runto --line N [--max N]")
 	}
+	return line, max, nil
+}
+
+// benchRunTo steps instruction by instruction until the chip reaches a line
+// (`--line N`), so "run to cursor" is a single round trip. `--max N` caps how
+// many instructions run (default 20000). It auto-pauses and restores the
+// previous pause state.
+func benchRunTo(addr string, chip any, line, max int, asJSON bool) int {
 	c, rc := benchDial(addr)
 	if c == nil {
 		return rc
 	}
 	defer c.Close()
+	resume, perr := benchPauseForRun(c)
+	if perr != nil {
+		fmt.Fprintln(os.Stderr, "ic10c:", perr)
+		return 2
+	}
+	defer resume()
 	res, err := c.RunTo(line, max, chip)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ic10c:", err)
@@ -1008,7 +1061,13 @@ func benchStep(addr string, chip any, ticks int, asJSON bool) int {
 		return rc
 	}
 	defer c.Close()
-	res, err := c.Run(ticks, chip)
+	resume, perr := benchPauseForRun(c)
+	if perr != nil {
+		fmt.Fprintln(os.Stderr, "ic10c:", perr)
+		return 2
+	}
+	defer resume()
+	res, err := c.Step(ticks, chip)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ic10c:", err)
 		return 1
@@ -1036,17 +1095,31 @@ func benchTrace(addr string, chip any, n int, asJSON bool) int {
 		return rc
 	}
 	defer c.Close()
+	resume, perr := benchPauseForRun(c)
+	if perr != nil {
+		fmt.Fprintln(os.Stderr, "ic10c:", perr)
+		return 2
+	}
+	defer resume()
 	res, err := c.Trace(n, chip)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ic10c:", err)
 		return 1
 	}
 	if asJSON {
-		return printJSON(res)
+		printJSON(res)
+		if res.Error != nil {
+			return 2
+		}
+		return 0
 	}
 	fmt.Printf("traced %d instruction(s), %d storage hit(s)\n", res.Steps, res.HitCount)
 	for _, h := range res.Hits {
 		fmt.Printf("  L%d  %s\n", h.PC, h.Text)
+	}
+	if res.Error != nil {
+		fmt.Fprintln(os.Stderr, "ic10c: the chip is stuck on an error, so trace stopped:", res.Error)
+		return 2
 	}
 	return 0
 }
@@ -1333,6 +1406,10 @@ func benchStackIDs(addr string, chip any, rest []string, asJSON bool) int {
 		st, err := c.State([]string{"stack"}, true, chip)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ic10c:", err)
+			return 1
+		}
+		if st.Stack == nil {
+			fmt.Fprintln(os.Stderr, "ic10c: the mod returned no stack state (is the chip selected and the mod current?)")
 			return 1
 		}
 		slots := order
@@ -1901,9 +1978,8 @@ func benchRun(addr, file string, chip any, stableIns, nanSafe bool, libDirs []st
 	defer c.Close()
 
 	// A testbench wants control over ticks: pause the world for the run (the
-	// chip is stepped with ProgrammableChip.Execute). The automatic resume does
-	// not take effect in game, so the world stays paused; resume it manually
-	// (`pause off`).
+	// chip is stepped with ProgrammableChip.Execute). PauseForRun restores the
+	// previous pause state on return (a no-op if the world was already paused).
 	resume, perr := benchPauseForRun(c)
 	if perr != nil {
 		fmt.Fprintln(os.Stderr, "ic10c:", perr)
@@ -1912,7 +1988,7 @@ func benchRun(addr, file string, chip any, stableIns, nanSafe bool, libDirs []st
 	defer resume()
 
 	rep, err := (&testbench.Runner{C: c, Code: code, Loaders: loaders, AllowRigDrift: allowRigDrift,
-		Reset: sc.Reset != nil && *sc.Reset}).Run(sc)
+		Reset: sc.Reset != nil && *sc.Reset, CaptureWrites: diff}).Run(sc)
 	if err != nil {
 		// Setup failed (push did not compile, the connection dropped): that is
 		// an environment failure, not a failing assertion (review B28).
@@ -1920,28 +1996,74 @@ func benchRun(addr, file string, chip any, stableIns, nanSafe bool, libDirs []st
 		return 2
 	}
 
+	var vmReport *testbench.Report
+	var diffRes *DiffResult
+	vmErr := ""
 	if diff {
-		vmReport, err := benchDiff(sc, code, loaders)
+		vmReport, err = benchDiff(sc, code, loaders)
 		if err != nil {
+			vmErr = err.Error()
 			fmt.Fprintln(os.Stderr, "ic10c: vm diff:", err)
-		} else if !asJSON {
-			fmt.Println("VM diff:")
-			fmt.Println(vmReport)
+		} else {
+			diffRes = compareReportsWithScenario(sc, rep, vmReport)
 		}
 	}
 
 	if asJSON {
-		printJSON(rep)
+		if diff {
+			printJSON(&runDiffJSON{Report: rep, VM: vmReport, Diff: diffRes, VMError: vmErr})
+		} else {
+			printJSON(rep)
+		}
 	} else {
 		fmt.Println(rep.String())
+		if diff {
+			fmt.Println()
+			fmt.Println("VM report:")
+			if vmErr != "" {
+				fmt.Println("  (VM run failed: " + vmErr + ")")
+			} else if vmReport != nil {
+				fmt.Println(vmReport.String())
+			}
+			fmt.Println()
+			if diffRes != nil {
+				fmt.Println(diffRes.String())
+			} else {
+				fmt.Println("REAL vs VM: no comparison (the VM run failed)")
+			}
+		}
+	}
+	return benchRunExit(rep, diff, vmReport, diffRes, vmErr)
+}
+
+// runDiffJSON keeps the real Report's fields at the top level
+// (cases/passed/failed/envFailed) for scripts written before --diff added live
+// comparison, while adding the VM report and the structured comparison under
+// vm/diff.
+type runDiffJSON struct {
+	*testbench.Report
+	VM      *testbench.Report `json:"vm,omitempty"`
+	Diff    *DiffResult       `json:"diff,omitempty"`
+	VMError string            `json:"vmError,omitempty"`
+}
+
+// benchRunExit maps a real report and optional diff result to the CLI exit code:
+// 2 for an environment/setup failure, 1 for a failing real assertion or any
+// VM/diff mismatch (including a VM run that could not complete), else 0.
+func benchRunExit(rep *testbench.Report, diff bool, vmReport *testbench.Report, diffRes *DiffResult, vmErr string) int {
+	if rep == nil {
+		return 2
 	}
 	if !rep.OK() {
-		// Keep the two apart on CI: 2 means the rig could not run the scenario,
-		// 1 means the program under test failed an assertion (review B28).
 		if rep.EnvFailed > 0 {
 			return 2
 		}
 		return 1
+	}
+	if diff {
+		if vmErr != "" || vmReport == nil || !vmReport.OK() || diffRes == nil || !diffRes.Matched {
+			return 1
+		}
 	}
 	return 0
 }
@@ -2066,10 +2188,11 @@ func benchOptions(flags []string, lim limitArgs, libDirs []string) (ic10.Options
 	return opts, nil
 }
 
-// benchDiff runs the scenario in the built-in VM and reports its expectations.
-// Ticks are modelled the way the game does them: Execute runs up to 128
-// instructions per tick, and a program that yields once per loop advances one
-// tick per iteration.
+// benchDiff runs the scenario in the built-in VM and reports its expectations
+// plus each case's write sequence. Ticks are modelled the way the game does
+// them: Execute runs up to 128 instructions per tick, and a program that yields
+// once per loop advances one tick per iteration. VM writes come from
+// Machine.OnWrite (logic writes) and Machine.OnSlotWrite (slot writes).
 func benchDiff(sc *testbench.Scenario, code string, loaders []string) (*testbench.Report, error) {
 	m := vm.New()
 	for _, chunk := range loaders {
@@ -2091,26 +2214,63 @@ func benchDiff(sc *testbench.Scenario, code string, loaders []string) (*testbenc
 		first = false
 		res := testbench.CaseResult{Name: cs.Name, Passed: true}
 		for k, v := range cs.Set {
-			port, logic, err := splitPortLogic(k)
+			port, logic, slot, err := testbench.SplitKeySlot(k)
 			if err != nil {
 				return nil, err
 			}
-			m.Set(port, logic, v)
+			if slot != nil {
+				m.SetSlot(port, *slot, logic, v)
+			} else {
+				m.Set(port, logic, v)
+			}
+		}
+		m.OnWrite = func(dev, logic string, v float64) {
+			val := testbench.Num(v)
+			res.Writes = append(res.Writes, testbench.WriteRecord{
+				Port: dev, Device: dev, Logic: logic, Slot: -1, Value: &val,
+			})
+		}
+		m.OnSlotWrite = func(dev, logic string, slot int, v float64) {
+			val := testbench.Num(v)
+			res.Writes = append(res.Writes, testbench.WriteRecord{
+				Port: dev, Device: dev, Logic: logic, Slot: slot, Value: &val,
+			})
 		}
 		if cs.Run > 0 {
 			if err := m.RunTicks(cs.Run); err != nil && err != vm.ErrStepLimit {
+				m.OnWrite = nil
+				m.OnSlotWrite = nil
 				return nil, err
 			}
 		}
+		m.OnWrite = nil
+		m.OnSlotWrite = nil
 		for k, want := range cs.Expect {
-			port, logic, err := splitPortLogic(k)
+			port, logic, slot, err := testbench.SplitKeySlot(k)
 			if err != nil {
 				return nil, err
 			}
-			got := m.Device(port).Values[logic]
-			if got != want {
+			var got float64
+			if slot != nil {
+				got = m.GetSlot(port, *slot, logic)
+			} else {
+				got = m.Device(port).Values[logic]
+			}
+			if !testbench.CloseEnough(want, got) {
 				res.Failures = append(res.Failures, testbench.Failure{
-					Key: k, Want: fmt.Sprint(want), Got: fmt.Sprint(got),
+					Key: k, Want: testbench.FormatNum(want), Got: testbench.FormatNum(got),
+				})
+			}
+		}
+		for k, want := range cs.ExpectReg {
+			got, ok := vmRegister(m, k)
+			if !ok {
+				res.Failures = append(res.Failures, testbench.Failure{
+					Key: k, Want: testbench.FormatNum(want), Got: "?",
+				})
+			} else if !testbench.CloseEnough(want, got) {
+				res.Failures = append(res.Failures, testbench.Failure{
+					Key: k, Want: testbench.FormatNum(want), Got: testbench.FormatNum(got),
 				})
 			}
 		}
@@ -2125,9 +2285,364 @@ func benchDiff(sc *testbench.Scenario, code string, loaders []string) (*testbenc
 	return rep, nil
 }
 
+// vmRegister reads a chip register by the name the scenario uses. The VM keeps
+// ra/sp in the fixed register file indices after r0..r15.
+func vmRegister(m *vm.Machine, name string) (float64, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "ra":
+		return m.Regs[16], true
+	case "sp":
+		return m.Regs[17], true
+	}
+	low := strings.ToLower(strings.TrimSpace(name))
+	if len(low) >= 2 && low[0] == 'r' {
+		if n, err := strconv.Atoi(low[1:]); err == nil && n >= 0 && n < 16 {
+			return m.Regs[n], true
+		}
+	}
+	return 0, false
+}
+
+// WriteMismatch is one difference between the real and VM write sequences.
+type WriteMismatch struct {
+	Case    string                 `json:"case,omitempty"`
+	Index   int                    `json:"index"`
+	Kind    string                 `json:"kind"` // real-only, vm-only, write-diff
+	Message string                 `json:"message"`
+	Real    *testbench.WriteRecord `json:"real,omitempty"`
+	VM      *testbench.WriteRecord `json:"vm,omitempty"`
+}
+
+// CaseDiff is the REAL vs VM comparison for one scenario case.
+type CaseDiff struct {
+	Name            string                  `json:"name"`
+	RealPassed      bool                    `json:"realPassed"`
+	VMPassed        bool                    `json:"vmPassed"`
+	RealFailures    []testbench.Failure     `json:"realFailures,omitempty"`
+	VMFailures      []testbench.Failure     `json:"vmFailures,omitempty"`
+	RealErr         string                  `json:"realError,omitempty"`
+	VMErr           string                  `json:"vmError,omitempty"`
+	AssertionsMatch bool                    `json:"assertionsMatch"`
+	WritesMatch     bool                    `json:"writesMatch"`
+	RealWrites      []testbench.WriteRecord `json:"realWrites,omitempty"`
+	VMWrites        []testbench.WriteRecord `json:"vmWrites,omitempty"`
+	WriteMismatches []WriteMismatch         `json:"writeMismatches,omitempty"`
+	Mismatches      []string                `json:"mismatches,omitempty"`
+}
+
+// DiffResult is the full real-machine vs VM comparison.
+type DiffResult struct {
+	Matched             bool       `json:"matched"`
+	Cases               []CaseDiff `json:"cases"`
+	MismatchedCases     int        `json:"mismatchedCases"`
+	AssertionMismatches int        `json:"assertionMismatches"`
+	WriteMismatches     int        `json:"writeMismatches"`
+}
+
+// String renders the REAL vs VM section: a one-line clean summary or every
+// differing case with its assertion and write mismatches.
+func (d *DiffResult) String() string {
+	if d == nil {
+		return "REAL vs VM: no comparison"
+	}
+	var b strings.Builder
+	if d.Matched {
+		fmt.Fprintf(&b, "REAL vs VM: match (%d case(s), assertions and write traces agree)", len(d.Cases))
+		return b.String()
+	}
+	fmt.Fprintf(&b, "REAL vs VM: %d/%d case(s) differ (%d assertion mismatch(es), %d write mismatch(es))",
+		d.MismatchedCases, len(d.Cases), d.AssertionMismatches, d.WriteMismatches)
+	for _, c := range d.Cases {
+		if c.AssertionsMatch && c.WritesMatch {
+			continue
+		}
+		fmt.Fprintf(&b, "\n✗ %s", c.Name)
+		for _, m := range c.Mismatches {
+			fmt.Fprintf(&b, "\n    %s", m)
+		}
+	}
+	return b.String()
+}
+
+// compareReports compares a real report and a VM report per case: pass/fail,
+// the failure lists (order-insensitive), and the write sequence.
+func compareReports(real, vmRep *testbench.Report) *DiffResult {
+	return compareReportsWithScenario(nil, real, vmRep)
+}
+
+// compareReportsWithScenario is compareReports with the scenario available so
+// each case's `set` values can seed the per-device value state. The game's
+// store path does not re-write an unchanged value; seeding from `set` (and
+// carrying the state across cases) lets the VM's raw write trace be normalised
+// the same way as the real trace.
+func compareReportsWithScenario(sc *testbench.Scenario, real, vmRep *testbench.Report) *DiffResult {
+	d := &DiffResult{}
+	if real == nil || vmRep == nil {
+		return d
+	}
+	stateReal := map[string]testbench.WriteRecord{}
+	stateVM := map[string]testbench.WriteRecord{}
+	n := len(real.Cases)
+	if len(vmRep.Cases) > n {
+		n = len(vmRep.Cases)
+	}
+	d.Matched = true
+	for i := 0; i < n; i++ {
+		if sc != nil && i < len(sc.Cases) {
+			for k, v := range sc.Cases[i].Set {
+				port, logic, slot, err := testbench.SplitKeySlot(k)
+				if err != nil {
+					continue
+				}
+				val := testbench.Num(v)
+				seed := testbench.WriteRecord{Port: port, Logic: logic, Slot: -1, Value: &val}
+				if slot != nil {
+					seed.Slot = *slot
+				}
+				stateReal[writeKey(seed)] = seed
+				stateVM[writeKey(seed)] = seed
+			}
+		}
+		hasReal := i < len(real.Cases)
+		hasVM := i < len(vmRep.Cases)
+		var rc, vc testbench.CaseResult
+		if hasReal {
+			rc = real.Cases[i]
+		}
+		if hasVM {
+			vc = vmRep.Cases[i]
+		}
+		name := rc.Name
+		if name == "" {
+			name = vc.Name
+		}
+		if name == "" {
+			name = fmt.Sprintf("case %d", i+1)
+		}
+		cd := CaseDiff{
+			Name:         name,
+			RealPassed:   rc.Passed,
+			VMPassed:     vc.Passed,
+			RealFailures: sortedFailures(rc.Failures),
+			VMFailures:   sortedFailures(vc.Failures),
+			RealErr:      rc.Err,
+			VMErr:        vc.Err,
+		}
+		switch {
+		case !hasReal:
+			cd.AssertionsMatch = false
+			cd.Mismatches = append(cd.Mismatches, "case missing from real report")
+		case !hasVM:
+			cd.AssertionsMatch = false
+			cd.Mismatches = append(cd.Mismatches, "case missing from VM report")
+		default:
+			cd.AssertionsMatch = rc.Passed == vc.Passed && failuresEqual(rc.Failures, vc.Failures)
+			if rc.Passed != vc.Passed {
+				cd.Mismatches = append(cd.Mismatches,
+					fmt.Sprintf("pass/fail differs: real=%v vm=%v", rc.Passed, vc.Passed))
+			}
+			if !failuresEqual(rc.Failures, vc.Failures) {
+				cd.Mismatches = append(cd.Mismatches,
+					fmt.Sprintf("failures differ: real=[%s] vm=[%s]",
+						formatFailures(rc.Failures), formatFailures(vc.Failures)))
+			}
+		}
+		if !cd.AssertionsMatch {
+			d.AssertionMismatches++
+		}
+		if hasReal && hasVM {
+			rw := collapseWritesWithState(rc.Writes, stateReal)
+			vw := collapseWritesWithState(vc.Writes, stateVM)
+			compareWriteSequences(&cd, rw, vw)
+			d.WriteMismatches += len(cd.WriteMismatches)
+		} else {
+			cd.WritesMatch = false
+		}
+		if !cd.AssertionsMatch || !cd.WritesMatch {
+			d.Matched = false
+			d.MismatchedCases++
+		}
+		d.Cases = append(d.Cases, cd)
+	}
+	return d
+}
+
+// collapseRepeatedWrites drops writes that repeat the previous value for the
+// same target/logic/slot. The game's IC10 store path does not re-write a logic
+// value that is already equal (observed on a real LED: writing 205 every loop
+// records once), while the VM's OnWrite hook records every store instruction.
+// Normalising both sides keeps the diff about actual state transitions.
+func writeKey(w testbench.WriteRecord) string {
+	return writeTarget(w) + "\x00" + w.Logic + "\x00" + strconv.Itoa(w.Slot)
+}
+
+func collapseRepeatedWrites(ws []testbench.WriteRecord) []testbench.WriteRecord {
+	if len(ws) < 2 {
+		return ws
+	}
+	return collapseWritesWithState(ws, map[string]testbench.WriteRecord{})
+}
+
+func collapseWritesWithState(ws []testbench.WriteRecord, state map[string]testbench.WriteRecord) []testbench.WriteRecord {
+	out := make([]testbench.WriteRecord, 0, len(ws))
+	for _, w := range ws {
+		key := writeKey(w)
+		if prev, ok := state[key]; ok && sameWriteValue(prev.Value, w.Value) {
+			continue
+		}
+		state[key] = w
+		out = append(out, w)
+	}
+	return out
+}
+
+func compareWriteSequences(cd *CaseDiff, rw, vw []testbench.WriteRecord) {
+	rw = collapseRepeatedWrites(rw)
+	vw = collapseRepeatedWrites(vw)
+	cd.RealWrites = rw
+	cd.VMWrites = vw
+	cd.WritesMatch = true
+	n := len(rw)
+	if len(vw) > n {
+		n = len(vw)
+	}
+	for i := 0; i < n; i++ {
+		switch {
+		case i >= len(rw):
+			v := vw[i]
+			cd.WriteMismatches = append(cd.WriteMismatches, WriteMismatch{
+				Case: cd.Name, Index: i, Kind: "vm-only", VM: &v,
+				Message: fmt.Sprintf("VM wrote %s at #%d but real did not", formatWrite(v), i),
+			})
+		case i >= len(vw):
+			r := rw[i]
+			cd.WriteMismatches = append(cd.WriteMismatches, WriteMismatch{
+				Case: cd.Name, Index: i, Kind: "real-only", Real: &r,
+				Message: fmt.Sprintf("real wrote %s at #%d but VM did not", formatWrite(r), i),
+			})
+		default:
+			r, v := rw[i], vw[i]
+			if msg := compareWrite(r, v); msg != "" {
+				cd.WriteMismatches = append(cd.WriteMismatches, WriteMismatch{
+					Case: cd.Name, Index: i, Kind: "write-diff", Real: &r, VM: &v, Message: msg,
+				})
+			}
+		}
+	}
+	if len(cd.WriteMismatches) > 0 {
+		cd.WritesMatch = false
+		for _, wm := range cd.WriteMismatches {
+			cd.Mismatches = append(cd.Mismatches, fmt.Sprintf("write #%d: %s", wm.Index, wm.Message))
+		}
+	}
+}
+
+func compareWrite(r, v testbench.WriteRecord) string {
+	var parts []string
+	if rt, vt := writeTarget(r), writeTarget(v); rt != vt {
+		parts = append(parts, fmt.Sprintf("target real %q vs vm %q", rt, vt))
+	}
+	if r.Logic != v.Logic {
+		parts = append(parts, fmt.Sprintf("logic real %q vs vm %q", r.Logic, v.Logic))
+	}
+	if r.Slot != v.Slot {
+		parts = append(parts, fmt.Sprintf("slot real %d vs vm %d", r.Slot, v.Slot))
+	}
+	if !sameWriteValue(r.Value, v.Value) {
+		parts = append(parts, fmt.Sprintf("value real %s vs vm %s", writeValue(r), writeValue(v)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("real %s vs vm %s (%s)", formatWrite(r), formatWrite(v), strings.Join(parts, ", "))
+}
+
+func writeTarget(w testbench.WriteRecord) string {
+	s := w.Port
+	if s == "" {
+		s = w.Device
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func writeValue(w testbench.WriteRecord) string {
+	if w.Value == nil {
+		return "null"
+	}
+	return w.Value.String()
+}
+
+func formatWrite(w testbench.WriteRecord) string {
+	target := writeTarget(w)
+	if target == "" {
+		target = "?"
+	}
+	logic := w.Logic
+	if w.Slot >= 0 {
+		logic = fmt.Sprintf("slot[%d].%s", w.Slot, w.Logic)
+	}
+	return fmt.Sprintf("%s.%s=%s", target, logic, writeValue(w))
+}
+
+func sameWriteValue(a, b *testbench.Num) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	av, bv := float64(*a), float64(*b)
+	if math.IsNaN(av) && math.IsNaN(bv) {
+		return true
+	}
+	if math.IsInf(av, 0) || math.IsInf(bv, 0) {
+		return av == bv
+	}
+	return testbench.CloseEnough(av, bv) || testbench.CloseEnough(bv, av)
+}
+
+func sortedFailures(fs []testbench.Failure) []testbench.Failure {
+	if len(fs) == 0 {
+		return nil
+	}
+	out := append([]testbench.Failure(nil), fs...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Key != out[j].Key {
+			return out[i].Key < out[j].Key
+		}
+		if out[i].Want != out[j].Want {
+			return out[i].Want < out[j].Want
+		}
+		return out[i].Got < out[j].Got
+	})
+	return out
+}
+
+func failuresEqual(a, b []testbench.Failure) bool {
+	sa, sb := sortedFailures(a), sortedFailures(b)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i] != sb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func formatFailures(fs []testbench.Failure) string {
+	sf := sortedFailures(fs)
+	parts := make([]string, 0, len(sf))
+	for _, f := range sf {
+		parts = append(parts, fmt.Sprintf("%s: want %s, got %s", f.Key, f.Want, f.Got))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// parseWrite parses `set` operands: dN.Logic=value, id:N.Logic=value,
+// db.Logic=value (optionally dN:conn/id:N:conn), and the slot forms
+// dN.slot[i].Logic=value, db.slot[i].Logic=value and id:N.slot[i].Logic=value.
 func parseWrite(s string) (testbench.DeviceWrite, bool) {
 	eq := strings.IndexByte(s, '=')
-	if eq < 0 {
+	if eq <= 0 {
 		return testbench.DeviceWrite{}, false
 	}
 	v, err := strconv.ParseFloat(strings.TrimSpace(s[eq+1:]), 64)
@@ -2135,45 +2650,70 @@ func parseWrite(s string) (testbench.DeviceWrite, bool) {
 		return testbench.DeviceWrite{}, false
 	}
 	key := s[:eq]
-	if len(key) > 3 && strings.EqualFold(key[:3], "id:") {
-		rest := key[3:]
-		dot := strings.IndexByte(rest, '.')
-		if dot <= 0 || dot == len(rest)-1 {
+	var (
+		devicePart string
+		logic      string
+		slot       *int
+	)
+	if idx := strings.Index(strings.ToLower(key), ".slot["); idx >= 0 {
+		devicePart = key[:idx]
+		rest := key[idx+len(".slot["):]
+		close := strings.IndexByte(rest, ']')
+		if close <= 0 {
 			return testbench.DeviceWrite{}, false
 		}
-		idPart := rest[:dot]
-		var conn *int
-		if c := strings.IndexByte(idPart, ':'); c >= 0 { // id:N:conn.Logic
-			n, err := strconv.Atoi(idPart[c+1:])
-			if err != nil {
-				return testbench.DeviceWrite{}, false
-			}
-			conn = &n
-			idPart = idPart[:c]
-		}
-		id, err := strconv.Atoi(idPart)
-		if err != nil {
+		n, err := strconv.Atoi(rest[:close])
+		if err != nil || n < 0 {
 			return testbench.DeviceWrite{}, false
 		}
-		return testbench.DeviceWrite{ID: &id, Conn: conn, Logic: rest[dot+1:], Value: v}, true
+		tail := rest[close+1:]
+		if len(tail) < 2 || tail[0] != '.' || tail[1:] == "" {
+			return testbench.DeviceWrite{}, false
+		}
+		logic = tail[1:]
+		slot = &n
+	} else {
+		dot := strings.IndexByte(key, '.')
+		if dot <= 0 || dot == len(key)-1 {
+			return testbench.DeviceWrite{}, false
+		}
+		devicePart = key[:dot]
+		logic = key[dot+1:]
 	}
-	port, logic, err := splitPortLogic(key)
-	if err != nil {
+	port, id, conn, ok := parseWriteTarget(devicePart)
+	if !ok {
 		return testbench.DeviceWrite{}, false
 	}
-	return testbench.DeviceWrite{Port: port, Logic: logic, Value: v}, true
+	return testbench.DeviceWrite{Port: port, ID: id, Conn: conn, Logic: logic, Slot: slot, Value: v}, true
 }
 
-func splitPortLogic(s string) (string, string, error) {
-	dot := strings.IndexByte(s, '.')
-	if dot <= 0 || dot == len(s)-1 {
-		return "", "", fmt.Errorf("bad key %q", s)
+func parseWriteTarget(part string) (port string, id *int, conn *int, ok bool) {
+	if part == "" {
+		return "", nil, nil, false
 	}
-	port := s[:dot]
-	if port[0] != 'd' && port[0] != 'D' {
-		port = "d" + port
+	if len(part) >= 3 && strings.EqualFold(part[:3], "id:") {
+		rest := part[3:]
+		if c := strings.IndexByte(rest, ':'); c >= 0 { // id:N:conn
+			n, err := strconv.Atoi(rest[c+1:])
+			if err != nil || n < 0 {
+				return "", nil, nil, false
+			}
+			conn = &n
+			rest = rest[:c]
+		}
+		n, err := strconv.Atoi(rest)
+		if err != nil || n < 0 {
+			return "", nil, nil, false
+		}
+		return "", &n, conn, true
 	}
-	return port, s[dot+1:], nil
+	if strings.ContainsAny(part, " \t") || strings.Contains(part, ".") {
+		return "", nil, nil, false
+	}
+	if part[0] != 'd' && part[0] != 'D' {
+		part = "d" + part
+	}
+	return part, nil, nil, true
 }
 
 func chipName(c testbench.Chip) string {

@@ -47,25 +47,33 @@ var required = []struct {
 }{
 	{"Assets.Scripts.Objects.Electrical.ProgrammableChip", []string{
 		"Execute", "ReadMemory", "WriteMemory", "ClearMemory", "GetStackSize",
-		"SetSourceCode", "GetSourceCode", "Reset", "LineNumber",
+		"SetSourceCode", "GetSourceCode", "Reset", "LineNumber", "SendUpdate",
+		"GetErrorCode", "CompilationError", "ErrorLineNumberString",
 		"_Registers", "_Stack", "_StackPointerIndex", "_ReturnAddressIndex", "_executeIndex",
 	}},
 	{"Assets.Scripts.Objects.Electrical.ICircuitHolder", []string{
-		"GetLogicableFromIndex", "GetLogicableFromId", "SetSourceCode", "GetSourceCode", "Execute",
+		"GetLogicableFromIndex", "GetLogicableFromId", "GetLogicBindings",
+		"SetSourceCode", "GetSourceCode", "Execute",
 	}},
 	{"Assets.Scripts.Objects.Electrical.CircuitHolders", []string{
 		"AllCircuitHolders", "Execute",
 	}},
-	{"Assets.Scripts.Objects.Motherboards.ProgrammableChipMotherboard", []string{
-		"InputFinished", "SetSourceCode", "GetSourceCode",
-	}},
 	{"Assets.Scripts.Objects.Pipes.ILogicable", []string{
 		"SetLogicValue", "GetLogicValue", "CanLogicWrite", "CanLogicRead",
+		"TotalSlots", "GetPrefabHash",
 	}},
-	{"Assets.Scripts.Objects.Motherboards.LogicType", []string{"Setting", "On"}},
+	{"Assets.Scripts.Objects.Pipes.IConnected", []string{"GetNetwork"}},
+	{"Assets.Scripts.Networks.CableNetwork", []string{"ReferenceId", "GetLogicValue"}},
+	{"Assets.Scripts.Objects.Motherboards.LogicType", []string{
+		"Setting", "On", "Open", "Mode", "Activate", "Lock", "Color", "Channel0",
+	}},
 	{"Assets.Scripts.Objects.Motherboards.LogicSlotType", nil},
-	{"WorldManager", []string{"IsGamePaused"}},
-	{"Assets.Scripts.Objects.Thing", []string{"PrefabName", "ReferenceId", "_customName", "DisplayName", "Transform"}},
+	{"WorldManager", []string{"IsGamePaused", "SetGamePause", "CurrentWorldName"}},
+	{"Assets.Scripts.GameManager", []string{"GetGameVersion", "GameState", "RunSimulation"}},
+	{"Assets.Scripts.Objects.Thing", []string{
+		"PrefabName", "ReferenceId", "_customName", "CustomName", "DisplayName",
+		"Transform", "Interactables", "Powered", "PoweredValue",
+	}},
 	{"Assets.Scripts.Objects.Entities.Human", []string{
 		"LocalHuman", "AllHumans",
 	}},
@@ -75,6 +83,23 @@ var required = []struct {
 	{"Assets.Scripts.DynamicBodyBag", []string{
 		"AllBodyBags", "PlayersDisplayName", "Brain",
 	}},
+	{"Assets.Scripts.Networking.NetworkManager", []string{
+		"NetworkState", "IsServer", "IsClient", "CurrentGameSession", "CurrentTransport",
+		"SampleConnections", "Instance", "GameSessionList",
+		"_hostId", "_hostSteamId", "bHasSteamP2PConnections", "steamLobby",
+	}},
+	{"Assets.Scripts.Networking.NetworkState", []string{"Online"}},
+	{"GameSession", []string{
+		"SessionId", "Name", "Password", "Version", "Address", "Port",
+		"Players", "MaxPlayers", "UpTime", "MapName", "Latency", "SteamId",
+	}},
+	{"ServerListManager", []string{"TargetServerItem", "_selectedSession"}},
+	{"Assets.Scripts.NetworkClient", []string{"Interact", "SendToServer"}},
+	{"Assets.Scripts.Networking.SetLogicFromClient", []string{"LogicId", "LogicType", "Value"}},
+	{"Assets.Scripts.UI.InputSourceCode", []string{"Instance", "PauseGameToggle"}},
+	{"Assets.Scripts.Objects.Interactable", []string{"Action"}},
+	{"Assets.Scripts.Objects.InteractableType", []string{"Open", "Mode", "Activate", "Lock", "OnOff", "Color"}},
+	{"Assets.Scripts.Objects.Slot", []string{"Occupant", "Get"}},
 }
 
 func main() {

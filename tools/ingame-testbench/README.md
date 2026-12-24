@@ -33,10 +33,13 @@ game's terms of service — do not enable or use it there. It does not modify th
 game or send anything beyond `127.0.0.1`. Unofficial; not affiliated with
 RocketWerkz / Stationeers. Use at your own risk.
 
-It uses **one Harmony patch** (`WriteTrace`): a prefix on `ILogicable.SetLogicValue`
-that records device writes so a script's write-only logic can be compared. Everything
-else goes through the game's public API, with reflection only for the chip's private
-register/stack arrays. It does nothing until a client connects.
+It uses **one Harmony patch** (`WriteTrace`): a prefix/postfix pair on
+`ILogicable.SetLogicValue` that records device writes so a script's write-only
+logic can be compared. In-game testing (0.2.6437, mod 0.5.14) confirmed that IC10
+script writes (e.g. `s d4 Setting 43`) **are** captured alongside the game's own
+writes; nested override → base calls are recorded once (outermost call only).
+Everything else goes through the game's public API, with reflection only for the
+chip's private register/stack arrays. It does nothing until a client connects.
 
 ## Test-bench save
 
@@ -95,7 +98,8 @@ address and optionally auto-load a save at startup:
 { "host": "127.0.0.1", "port": 7800, "autoload": "testbench", "autoloadDelay": 90 }
 ```
 
-`autoload` names a folder under `saves/`; `autoloadDelay` is how many seconds
+`host` accepts `"localhost"` or any loopback IP (`127.0.0.1`, `::1`);
+non-loopback addresses are refused. `autoload` names a folder under `saves/`; `autoloadDelay` is how many seconds
 after launch to load it (the game crashes if a save is loaded during
 `GameManager.Start`, so keep it comfortably past boot; 90 is safe). The mod then
 loads the save the same way the main menu's "load latest" does

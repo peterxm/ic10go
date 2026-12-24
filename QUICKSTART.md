@@ -97,7 +97,7 @@ ic10c -L zh --help      # 强制中文
 ./ic10c minify --keep-defines -o small.ic big.ic
 ```
 
-`minify` 只做行级压缩（删注释 / `alias` / `define` / 未用标签、内联、删不可达、压缩重复尾段）。
+`minify` 只做行级压缩（删注释 / `alias` / `define` / 未用标签、内联、删不可达）。
 脚本本身没有冗余时它不会更短：一份 128 行、119 条指令的圆盘控制脚本 `minify` 后仍是 119 条
 —— 真正的空间在编译器的指令选择（例如回边 `if … { goto L }` 是否折成单条分支），不在 `minify`。
 
@@ -106,9 +106,12 @@ ic10c -L zh --help      # 强制中文
 ```bash
 ./ic10c stats blink.icg
 # lines        4 / 128
-# bytes       28 / 4096
-# max line     9 / 90
+# bytes       39 / 4096
+# max line    15 / 90
 # registers    1 / 16
+# peak live    1 / 16
+# stack user   0 / 128 (fixed)
+# stack comp   0 (unused)
 ```
 
 ## 5. 语法速览
@@ -131,7 +134,7 @@ func main() {
 }
 ```
 
-> 单位后缀（编译期换算）：温度 `c`/`f`/`k` → 开尔文；压力 `Pa`/`kPa`/`MPa`/`bar`/`psi` → 千帕；功率 `W`/`kW`/`MW` → 瓦；时间 `ms`/`s`/`min`/`h` → 秒；比例 `50%`/`30pct` → `0.5`/`0.3`；角度 `deg` → 弧度、`rad` 为基准。
+> 单位后缀（编译期换算）：温度 `c`/`f`/`k` → 开尔文；压力 `Pa`/`kPa`/`MPa`/`GPa`/`bar`/`psi` → 千帕；功率 `W`/`kW`/`MW` → 瓦；时间 `ms`/`s`/`min`/`h` → 秒；比例 `50%`/`30pct` → `0.5`/`0.3`；角度 `deg` → 弧度、`rad` 为基准。
 
 ### 设备读写
 

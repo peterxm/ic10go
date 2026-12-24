@@ -100,6 +100,8 @@ type ChipJSON struct {
 	// Vars is the debugger watch table: which source variable is in which
 	// register (r0..r15) at each source line.
 	Vars []Var `json:"vars,omitempty"`
+	// Data is this chip's data segment and one-time loader description.
+	Data DataSegment `json:"data"`
 }
 
 // TickInfo is the per-tick instruction budget analysis (see `ic10c tick`): the
@@ -287,6 +289,7 @@ func BuildJSON(name string, src []byte, opts Options) (BuildResult, error) {
 			Setup:   ch.Setup,
 			LineMap: ch.LineMap,
 			Vars:    ch.Vars,
+			Data:    ch.Data,
 		}
 		if len(ch.Loaders) > 1 {
 			chipJSON.Loaders = ch.Loaders

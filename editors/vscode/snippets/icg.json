@@ -51,8 +51,8 @@
   },
   "Device read": {
     "prefix": "read",
-    "body": ["${1:d0}.${2:On} = ${3:1}"],
-    "description": "write a device logic type"
+    "body": ["${1:d0}.${2:Temperature}"],
+    "description": "read a device logic type"
   },
   "Dynamic logic read": {
     "prefix": "readlt",
@@ -196,12 +196,12 @@
   "Read by ReferenceId": {
     "prefix": "readbyid",
     "body": ["readById(${1:id}, ${2:LogicType.Open})"],
-    "description": "read a logic type by device ReferenceId (IC10 ld)"
+    "description": "read a logic type by device ReferenceId (IC10 l; legacy ld with --legacy-by-id)"
   },
   "Write by ReferenceId": {
     "prefix": "writebyid",
     "body": ["writeById(${1:id}, ${2:LogicType.Open}, ${3:1})"],
-    "description": "write a logic type by device ReferenceId (IC10 sd)"
+    "description": "write a logic type by device ReferenceId (IC10 s; legacy sd with --legacy-by-id)"
   },
   "Dynamic slot read": {
     "prefix": "readdevslot",
@@ -271,6 +271,11 @@
       "}"
     ],
     "description": "multi-chip: a named network bus (channel contract)"
+  },
+  "Bus access point": {
+    "prefix": "use",
+    "body": ["use ${1:Bus} on ${2:dev:conn}"],
+    "description": "multi-chip: bind a bus access point to a device/connection"
   },
   "Import": {
     "prefix": "import",

@@ -52,34 +52,98 @@ func dataLoaderFor(info *sema.Info, opts Options) (string, error) {
 		return fmt.Sprintf("put db %d %s\n", addr, v)
 	}
 	var b strings.Builder
-	b.WriteString(write(info.Sentinel, formatDataFloat(info.DataVersion)))
+	version := formatDataFloat(info.DataVersion)
+	if version == "" {
+		return "", fmt.Errorf("data loader: version sentinel is not a finite number")
+	}
+	b.WriteString(write(info.Sentinel, version))
 	for _, t := range info.Data {
 		for i, v := range t.Values {
+			if v == "" || strings.EqualFold(strings.TrimSpace(v), "nan") {
+				return "", fmt.Errorf("data loader: table %s slot %d would emit a bare nan literal (game halts)", t.Name, i)
+			}
 			b.WriteString(write(t.Base+i, v))
 		}
 	}
 	return b.String(), nil
 }
 
-// SplitLoader splits a one-time loader into chunks of at most codegen.MaxLines
-// lines so each fits the chip editor; the chunks must be run in order. A loader
-// that already fits is returned as a single chunk, and an empty loader yields
-// nil.
+// SplitLoader splits a one-time loader into chunks that each fit the default
+// chip editor limits (lines, bytes and per-line length); the chunks must be run
+// in order. A loader that already fits is returned as a single chunk, and an
+// empty loader yields nil.
 func SplitLoader(loader string) []string {
-	return SplitLoaderLines(loader, codegen.MaxLines)
+	chunks, _ := SplitLoaderWithLimits(loader, codegen.DefaultLimits)
+	return chunks
 }
 
-// SplitLoaderLines is SplitLoader with an explicit line limit per chunk. A
-// maxLines <= 0 falls back to the default codegen.MaxLines.
-func SplitLoaderLines(loader string, maxLines int) []string {
+// SplitLoaderWithLimits splits a one-time loader into chunks that each satisfy
+// all of limits via codegen.ValidateWith (lines, bytes and per-line rune
+// count). A single line that cannot fit any chunk is reported as an error.
+func SplitLoaderWithLimits(loader string, limits codegen.Limits) ([]string, error) {
+	limits = limits.Resolve()
 	if loader == "" {
-		return nil
-	}
-	if maxLines <= 0 {
-		maxLines = codegen.MaxLines
+		return nil, nil
 	}
 	lines := strings.Split(strings.TrimSuffix(loader, "\n"), "\n")
 	var chunks []string
+	var cur []string
+	flush := func() error {
+		if len(cur) == 0 {
+			return nil
+		}
+		chunk := strings.Join(cur, "\n") + "\n"
+		if err := codegen.ValidateWith(chunk, limits); err != nil {
+			return err
+		}
+		chunks = append(chunks, chunk)
+		cur = nil
+		return nil
+	}
+	for _, line := range lines {
+		candidate := append(append([]string(nil), cur...), line)
+		chunk := strings.Join(candidate, "\n") + "\n"
+		if err := codegen.ValidateWith(chunk, limits); err == nil {
+			cur = candidate
+			continue
+		}
+		if len(cur) == 0 {
+			return nil, fmt.Errorf("loader line exceeds chip editor limits: %w", codegen.ValidateWith(line+"\n", limits))
+		}
+		if err := flush(); err != nil {
+			return nil, err
+		}
+		cur = []string{line}
+		if err := codegen.ValidateWith(line+"\n", limits); err != nil {
+			return nil, fmt.Errorf("loader line exceeds chip editor limits: %w", err)
+		}
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return chunks, nil
+}
+
+// SplitLoaderLines is SplitLoader with an explicit line limit per chunk. A
+// maxLines <= 0 falls back to the default codegen.MaxLines. Byte and per-line
+// limits keep their defaults. On an unbreakable oversized line it falls back to
+// the line-only split (CompileResult rejects such a loader via
+// SplitLoaderWithLimits).
+func SplitLoaderLines(loader string, maxLines int) []string {
+	if maxLines <= 0 {
+		maxLines = codegen.MaxLines
+	}
+	if loader == "" {
+		return nil
+	}
+	limits := codegen.DefaultLimits
+	limits.Lines = maxLines
+	chunks, err := SplitLoaderWithLimits(loader, limits)
+	if err == nil {
+		return chunks
+	}
+	lines := strings.Split(strings.TrimSuffix(loader, "\n"), "\n")
+	chunks = nil
 	for len(lines) > 0 {
 		n := maxLines
 		if n > len(lines) {
@@ -163,7 +227,7 @@ func analyzeWithOptions(name string, src []byte, opts Options) (*sema.Info, erro
 func formatDataFloat(v float64) string {
 	switch {
 	case math.IsNaN(v):
-		return "nan"
+		return "" // callers reject NaN; never emit a bare nan literal
 	case math.IsInf(v, 1):
 		return "pinf"
 	case math.IsInf(v, -1):

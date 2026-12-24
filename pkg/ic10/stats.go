@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Stats summarises a generated IC10 program.
@@ -29,8 +30,8 @@ func StatsOf(code string) Stats {
 		lines := strings.Split(trimmed, "\n")
 		s.Lines = len(lines)
 		for _, ln := range lines {
-			if len(ln) > s.MaxLineLen {
-				s.MaxLineLen = len(ln)
+			if n := utf8.RuneCountInString(ln); n > s.MaxLineLen {
+				s.MaxLineLen = n
 			}
 		}
 	}

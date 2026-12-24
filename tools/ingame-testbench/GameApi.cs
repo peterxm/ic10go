@@ -6,15 +6,19 @@
 //   ProgrammableChip.ReadMemory(int address)->double
 //   ProgrammableChip.WriteMemory(int,double) / ClearMemory() / GetStackSize()
 //   ProgrammableChip.SetSourceCode(string) / GetSourceCode() / Reset()
+//   ProgrammableChip.SendUpdate()                   - client-mode source relay
+//   ProgrammableChip.GetErrorCode() / CompilationError / ErrorLineNumberString
 //   ProgrammableChip.LineNumber (double)
-//   ProgrammableChipMotherboard.InputFinished(string)
-//   ICircuitHolder.GetLogicableFromIndex(int deviceIndex, int networkIndex)
+//   ICircuitHolder.GetLogicableFromIndex(int, int) / GetLogicableFromId(int) / GetLogicBindings()
 //   ILogicable.SetLogicValue(LogicType,double) / GetLogicValue(LogicType)
 //   ILogicable.GetLogicValue(LogicSlotType,int slotId)
+//   ISlotWriteable.SetLogicValue(LogicSlotType,int,double) / CanLogicWrite(LogicSlotType,int)
+//   IConnected.GetNetwork(int) / CableNetwork.GetLogicValue(LogicType)
 //   CircuitHolders.AllCircuitHolders (List<ICircuitHolder>)
-//   WorldManager.IsGamePaused (static)
+//   WorldManager.IsGamePaused / SetGamePause / CurrentWorldName
+//   GameManager.GameState / RunSimulation / GetGameVersion
 //
-// Run `go run ./tools/dumpgameapi` after a game update to re-check them.
+// Run `go run ./tools/dumpgameapi -check` after a game update to re-check them.
 
 using System;
 using System.Collections.Generic;
@@ -859,85 +863,174 @@ namespace Ic10Go.Testbench
             catch { return false; }
         }
 
+        private const int MaxLoaderOps = 200000;
+
+        private static int LineNumberOf(ProgrammableChip chip)
+        {
+            try { return (int)chip.LineNumber; } catch { return -1; }
+        }
+
+        /// <summary>
+        /// Executes a straight-line loader until it completes (PC wraps back to
+        /// the start or jumps backwards), errors, or hits a bounded fallback
+        /// budget. Executes one instruction at a time so the wrap is visible;
+        /// stops on the first chip error instead of re-running the faulting
+        /// instruction (which both stalls the main thread and repeats its side
+        /// effects -- see review C5, `put db -1`).
+        /// </summary>
+        private static int RunLoader(ProgrammableChip chip, string loader)
+        {
+            int lines = Math.Max(1, LineCount(loader));
+            int budget = Math.Min(MaxLoaderOps, Math.Max(4096, lines * 16));
+            int startLine = LineNumberOf(chip);
+            if (startLine < 0) startLine = 0;
+            int prevLine = startLine;
+            int ops = 0;
+            while (ops < budget)
+            {
+                var err = ErrorOf(chip);
+                if (err != null)
+                    throw new BenchError("loader-error",
+                        "the chip errored while its one-time loader ran (run it once more after fixing it): " +
+                        err.ToString(Newtonsoft.Json.Formatting.None));
+                int line = LineNumberOf(chip);
+                if (ops > 0 && line >= 0 && (line <= startLine || line < prevLine || line >= lines))
+                    break; // completed: PC wrapped to the top / past the source / jumped backwards
+                try { chip.Execute(1); }
+                catch (Exception ex)
+                {
+                    throw new BenchError("loader-error",
+                        "the chip threw while its one-time loader ran: " + ex.Message);
+                }
+                ops++;
+                prevLine = line;
+            }
+            var lerr = ErrorOf(chip);
+            if (lerr != null)
+                throw new BenchError("loader-error",
+                    "the chip errored while its one-time loader ran (run it once more after fixing it): " +
+                    lerr.ToString(Newtonsoft.Json.Formatting.None));
+            return ops;
+        }
+
+        private static JObject BuildPushResult(ChipHandle handle, string code, int loaderChunks, int loaderOps)
+        {
+            var o = new JObject
+            {
+                ["chip"] = handle.ToJson(),
+                ["lines"] = LineCount(code),
+                ["loaders"] = loaderChunks,
+                ["loaderOps"] = loaderOps,
+            };
+            var err = ErrorOf(handle.Chip);
+            if (err != null) o["compileError"] = err;
+            return o;
+        }
+
         /// <summary>
         /// Uploads `code` (running each loader chunk once first, so data segments
-        /// and hoisted setup writes land before the runtime starts).
+        /// and hoisted setup writes land before the runtime starts). `reset`
+        /// defaults to true (the historical behavior); false skips the chip
+        /// Reset() calls. This synchronous path is for a simulating host / local
+        /// world; a multiplayer client uses PushClientAsync.
         /// </summary>
-        public static JObject Push(ChipHandle handle, string code, List<string> loaders)
+        public static JObject Push(ChipHandle handle, string code, List<string> loaders, bool reset = true)
         {
             var chip = handle.Chip;
             if (chip == null) throw new BenchError("no-chip", "selected holder is not a ProgrammableChip");
+            if (!GameManager.RunSimulation)
+                throw new BenchError("internal", "client push requires asynchronous dispatch");
 
             // A trailing newline would become an empty last line on the chip, so
             // trim it (and from the one-time loaders) before loading the source.
             code = (code ?? "").TrimEnd('\r', '\n');
 
-            // A dedicated-server client does not run the chip; it can only upload
-            // source, which the host compiles and executes. SendUpdate() relays the
-            // current source there (IntegratedCircuitHeader/Update fragments).
-            bool client = !GameManager.RunSimulation;
-
+            int loaderChunks = 0;
             int loaderOps = 0;
             if (loaders != null)
             {
                 foreach (var loader in loaders)
                 {
                     if (string.IsNullOrEmpty(loader)) continue;
-                    chip.SetSourceCode(loader.TrimEnd('\r', '\n'));
-                    if (client)
-                    {
-                        // Upload the loader and give the host a moment to run it, so
-                        // the data-segment stores land before we replace it with the
-                        // runtime (SetSourceCode keeps memory, resets code only).
-                        try { chip.SendUpdate(); } catch { }
-                        System.Threading.Thread.Sleep(800);
-                    }
-                    else
-                    {
-                        // Loaders are straight-line stores, so a fixed budget is
-                        // plenty -- but a chip stuck in an *error* state does not
-                        // advance and re-runs the faulting instruction for every
-                        // step, which is what froze the main thread (and with it the
-                        // whole testbench on port 7800) on 2026-10-14, when a
-                        // broken loader (`put db -1`, review C5) was executed here.
-                        // Run in small slices and stop at the first error.
-                        chip.Reset();
-                        int ops = Math.Max(4096, LineCount(loader) * 16);
-                        int done = 0;
-                        while (done < ops)
-                        {
-                            int slice = Math.Min(128, ops - done);
-                            chip.Execute(slice);
-                            done += slice;
-                            if (ErrorOf(chip) != null) break;
-                        }
-                        loaderOps += done;
-                        var lerr = ErrorOf(chip);
-                        if (lerr != null)
-                            throw new BenchError("loader-error",
-                                "the chip errored while its one-time loader ran (run it once more after fixing it): " +
-                                lerr.ToString(Newtonsoft.Json.Formatting.None));
-                    }
+                    loaderChunks++;
+                    string trimmed = loader.TrimEnd('\r', '\n');
+                    if (reset) chip.Reset();
+                    chip.SetSourceCode(trimmed);
+                    loaderOps += RunLoader(chip, trimmed);
                 }
             }
 
-            chip.Reset();
+            if (reset) chip.Reset();
             chip.SetSourceCode(code);
-            if (client)
-            {
-                try { chip.SendUpdate(); } catch { }
-                System.Threading.Thread.Sleep(400); // let the host apply the runtime
-            }
+            return BuildPushResult(handle, code, loaderChunks, loaderOps);
+        }
 
-            var o = new JObject
+        /// <summary>
+        /// Client-mode push: a dedicated-server client does not run the chip; it
+        /// uploads source via SendUpdate() and the host compiles/executes it.
+        /// Waiting for the host used to Thread.Sleep on the Unity main thread
+        /// (freezing the client); now each wait is a deferred main-thread action
+        /// (`runAfter`), so the game keeps running. The fixed 0.8s loader / 0.4s
+        /// runtime delays remain because a client cannot observe the host running
+        /// the loader.
+        /// </summary>
+        public static bool PushClientAsync(
+            ChipHandle handle, string code, List<string> loaders, bool reset,
+            Action<float, Action> runAfter, Action<JObject, Exception> complete)
+        {
+            var chip = handle.Chip;
+            if (chip == null) throw new BenchError("no-chip", "selected holder is not a ProgrammableChip");
+            if (GameManager.RunSimulation) return false;
+
+            if (loaders == null) loaders = new List<string>();
+            code = (code ?? "").TrimEnd('\r', '\n');
+            int loaderChunks = 0;
+            int index = 0;
+
+            Action<Exception> fail = ex =>
             {
-                ["chip"] = handle.ToJson(),
-                ["lines"] = LineCount(code),
-                ["loaderOps"] = loaderOps,
+                if (ex is BenchError) complete(null, ex);
+                else complete(null, new BenchError("internal", ex.Message));
             };
-            var err = ErrorOf(chip);
-            if (err != null) o["compileError"] = err;
-            return o;
+
+            Action finishRuntime = null;
+            Action nextLoader = null;
+            finishRuntime = () =>
+            {
+                try
+                {
+                    if (reset) chip.Reset();
+                    chip.SetSourceCode(code);
+                    try { chip.SendUpdate(); } catch { }
+                    runAfter(0.4f, () =>
+                    {
+                        try { complete(BuildPushResult(handle, code, loaderChunks, 0), null); }
+                        catch (Exception ex) { fail(ex); }
+                    });
+                }
+                catch (Exception ex) { fail(ex); }
+            };
+            nextLoader = () =>
+            {
+                try
+                {
+                    while (index < loaders.Count && string.IsNullOrEmpty(loaders[index])) index++;
+                    if (index < loaders.Count)
+                    {
+                        string loader = loaders[index++].TrimEnd('\r', '\n');
+                        chip.SetSourceCode(loader);
+                        try { chip.SendUpdate(); } catch { }
+                        loaderChunks++;
+                        runAfter(0.8f, nextLoader);
+                        return;
+                    }
+                    finishRuntime();
+                }
+                catch (Exception ex) { fail(ex); }
+            };
+
+            nextLoader();
+            return true;
         }
 
         // -- devices ----------------------------------------------------------
@@ -1322,7 +1415,6 @@ namespace Ic10Go.Testbench
         public static void SetLogic(ILogicable dev, string logic, int slot, bool hasSlot, double value, bool force = false, bool pulse = false)
         {
             if (dev == null) throw new BenchError("no-device", "no device on that port");
-            if (hasSlot) throw new BenchError("bad-request", "slot writes are not supported (read-only)");
             // A cable network is not ISetable, so the host's SetLogicFromClient
             // handler cannot apply a channel write: a multiplayer client has no
             // vanilla route to the network. Fail with a clear message instead of
@@ -1330,6 +1422,29 @@ namespace Ic10Go.Testbench
             // with clients connected, writes locally and works).
             if (!GameManager.RunSimulation && dev is CableNetwork)
                 throw new BenchError("needs-host", "network-channel writes must reach the host: connect the tool to the host's mod, or write the channel from a chip program");
+            if (hasSlot)
+            {
+                var st = ParseSlot(logic);
+                if (slot < 0)
+                    throw new BenchError("bad-request", "slot index must be >= 0 (got " + slot + ")");
+                var sw = dev as ISlotWriteable;
+                if (sw == null)
+                    throw new BenchError("slot-unsupported", "this device is not slot-writeable");
+                try
+                {
+                    if (!force && !sw.CanLogicWrite(st, slot))
+                        throw new BenchError("unknown-logic", logic + " is not writable on slot " + slot + " of this device (use force)");
+                    // SetLogicFromClient carries only a LogicType, not a slot, so
+                    // a client cannot relay a slot write to the host.
+                    if (!GameManager.RunSimulation)
+                        throw new BenchError("needs-host", "slot writes must reach the host: connect the tool to the host's mod, or write the slot from a chip program");
+                    if (pulse) sw.SetLogicValue(st, slot, 0.0); // rising edge for momentary logic
+                    sw.SetLogicValue(st, slot, value);
+                }
+                catch (BenchError) { throw; }
+                catch (Exception ex) { throw new BenchError("internal", "write slot " + slot + " " + logic + ": " + ex.Message); }
+                return;
+            }
             var t = ParseLogic(logic);
             try
             {
@@ -1418,8 +1533,9 @@ namespace Ic10Go.Testbench
             return false;
         }
 
-        /// <summary>The chip's _Registers array (r0..r15, then two slots that
-        /// are not sp/ra; sp/ra live in FSp/FRa), or null.</summary>
+        /// <summary>The chip's _Registers array, or null. _Registers[0..15] are
+        /// r0..r15; sp/ra live further along at the indices stored in
+        /// _StackPointerIndex / _ReturnAddressIndex (16 and 17 by default).</summary>
         public static double[] ReadRegisters(ProgrammableChip chip)
         {
             try { return FRegs?.GetValue(chip) as double[]; } catch { return null; }
@@ -1430,10 +1546,18 @@ namespace Ic10Go.Testbench
             if (dev == null) throw new BenchError("no-device", "no device on that port");
             try
             {
+                if (hasSlot)
+                {
+                    if (slot < 0)
+                        throw new BenchError("bad-request", "slot index must be >= 0 (got " + slot + ")");
+                    var st = ParseSlot(logic);
+                    if (!dev.CanLogicRead(st, slot))
+                        throw new BenchError("unknown-logic", logic + " is not readable on slot " + slot + " of this device");
+                    return dev.GetLogicValue(st, slot);
+                }
                 var t = ParseLogic(logic);
-                if (!hasSlot && !dev.CanLogicRead(t))
+                if (!dev.CanLogicRead(t))
                     throw new BenchError("unknown-logic", logic + " is not readable on this device");
-                if (hasSlot) return dev.GetLogicValue(ParseSlot(logic), slot);
                 return dev.GetLogicValue(t);
             }
             catch (BenchError) { throw; }
@@ -1507,9 +1631,20 @@ namespace Ic10Go.Testbench
             if (pc.HasValue) st["pc"] = pc.Value;
             try { st["line"] = GameApi.Num(chip.LineNumber); } catch { }
 
-            if (Has("program")) st["program"] = new JObject { ["lines"] = LineCount(SourceOf(chip)) };
+            if (Has("program"))
+            {
+                int current = -1;
+                try { current = (int)Math.Round(chip.LineNumber); } catch { }
+                st["program"] = new JObject
+                {
+                    ["lines"] = LineCount(SourceOf(chip)),
+                    ["current"] = current,
+                };
+            }
 
-            if (Has("errors")) st["errors"] = ErrorOf(chip) ?? new JObject { ["code"] = "" };
+            // Always return the same object shape, with an empty code and
+            // line -1 when there is no error.
+            if (Has("errors")) st["errors"] = ErrorOf(chip) ?? NoError();
 
             if (Has("devices"))
             {
@@ -1647,7 +1782,20 @@ namespace Ic10Go.Testbench
             return arr.Count > 0 ? arr : null;
         }
 
-        private static JObject ErrorOf(ProgrammableChip chip)
+        public static JObject NoError()
+        {
+            return new JObject
+            {
+                ["code"] = "",
+                ["compilation"] = false,
+                ["line"] = -1,
+                ["lineText"] = "",
+            };
+        }
+
+        /// <summary>The chip's error state in one consistent shape, or null when
+        /// there is no error.</summary>
+        public static JObject ErrorOf(ProgrammableChip chip)
         {
             try
             {
@@ -1697,14 +1845,42 @@ namespace Ic10Go.Testbench
         }
 
         /// <summary>
+        /// Returns null when loading a save is safe (we are at the main menu),
+        /// otherwise a human-readable reason why it is refused. Policy: the game
+        /// state must be None and the active scene must be the main-menu scene
+        /// "Base"; the existing long-boot fallback (after 180s, any non-empty,
+        /// non-Splash scene) is retained for unusual menu scene names. Calling
+        /// LoadGame from inside a world leaves it stuck in Loading / "failed to
+        /// start game", so world.load and autoload share this exact guard.
+        /// </summary>
+        public static string LoadSaveRejection()
+        {
+            string gs = GameStateName();
+            string scene = SceneName();
+            string shownScene = string.IsNullOrEmpty(scene) ? "(unknown)" : scene;
+            if (gs != "None")
+                return "world.load is only allowed at the main menu (game state "
+                    + (string.IsNullOrEmpty(gs) ? "(unknown)" : gs)
+                    + ", scene " + shownScene + "); return to the main menu first";
+            if (scene == "Base") return null;
+            float t = 0f;
+            try { t = Time.realtimeSinceStartup; } catch { }
+            if (t > 180f && !string.IsNullOrEmpty(scene) && scene != "Splash") return null;
+            return "world.load is waiting for the main menu (game state None, scene " + shownScene + ")";
+        }
+
+        /// <summary>
         /// Loads a save file. This is the same entry point the main menu's
         /// "load latest" uses (LoadHelper.LoadGame(path, stationName)); the
         /// `loadgame` console command takes a world id, not a save, so it is
-        /// not used here.
+        /// not used here. Refused with stable code `not-at-menu` unless we are
+        /// at the main menu (see LoadSaveRejection).
         /// </summary>
         public static string LoadSave(string name)
         {
             if (string.IsNullOrEmpty(name)) throw new BenchError("bad-request", "world.load needs a save name");
+            string blocked = LoadSaveRejection();
+            if (blocked != null) throw new BenchError("not-at-menu", blocked);
             string path = ResolveSavePath(name, out string station);
             try
             {
@@ -1832,19 +2008,32 @@ namespace Ic10Go.Testbench
             catch { return false; }
         }
 
+        /// <summary>Upper bound for `run`/`step` ticks, keeping one request from
+        /// freezing the Unity main thread. 10000 ticks is 1.28M interpreter
+        /// instructions; larger runs should be split by the caller.</summary>
+        public const int MaxRunTicks = 10000;
+
         /// <summary>Advances the chip by `ticks` game ticks (128 instructions each).</summary>
         public static JObject Run(ChipHandle handle, int ticks)
         {
             var chip = handle.Chip;
             if (chip == null) throw new BenchError("no-chip", "selected holder is not a ProgrammableChip");
-            if (ticks < 0) ticks = 0;
+            if (ticks < 0 || ticks > MaxRunTicks)
+                throw new BenchError("bad-request",
+                    "ticks must be between 0 and " + MaxRunTicks + " (got " + ticks + ")");
 
+            int done = 0;
             for (int i = 0; i < ticks; i++)
             {
+                // An errored chip does not advance and re-runs the faulting
+                // instruction every tick (repeating its side effects), so stop.
+                if (ErrorOf(chip) != null) break;
                 try { chip.Execute(128); }
                 catch (Exception ex) { throw new BenchError("internal", "execute: " + ex.Message); }
+                done++;
             }
-            var o = new JObject { ["ticks"] = ticks };
+            var o = new JObject { ["ticks"] = done };
+            if (done != ticks) o["requestedTicks"] = ticks;
             try { o["line"] = GameApi.Num(chip.LineNumber); } catch { }
             var err = ErrorOf(chip);
             if (err != null) o["error"] = err;

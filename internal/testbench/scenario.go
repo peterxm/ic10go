@@ -66,6 +66,10 @@ type CaseResult struct {
 	// on CI a broken rig has to be distinguishable from a codegen regression
 	// (review B28).
 	Env bool `json:"envError,omitempty"`
+	// Writes is the device-write trace captured between the case's `run` and
+	// its expectations, when Runner.CaptureWrites is enabled. Nothing is
+	// reported when write capture is off.
+	Writes []WriteRecord `json:"writes,omitempty"`
 }
 
 // Report is the outcome of a scenario run.
@@ -139,6 +143,11 @@ type Runner struct {
 	// AllowRigDrift skips the wiring check (see CheckRig) for a rig that
 	// legitimately differs from the scenario's declared ports.
 	AllowRigDrift bool
+	// CaptureWrites reads the mod's write trace per case (`writes`, clear
+	// before the case's run, snapshot after it). Used by `run --diff` so the
+	// real chip's write sequence can be compared with the VM's. It costs two
+	// extra round trips per case and requires a mod with the `writes` command.
+	CaptureWrites bool
 }
 
 // Run uploads the program and runs every case.
@@ -160,13 +169,19 @@ func (r *Runner) Run(s *Scenario) (*Report, error) {
 		return nil, fmt.Errorf("push did not compile; the chip still runs its previous program: %w", res.CompileError)
 	}
 
-	if !r.AllowRigDrift {
+	var wf *writeFilter
+	if !r.AllowRigDrift || r.CaptureWrites {
 		st, err := r.C.State([]string{"devices"}, false, chip)
 		if err != nil {
 			return nil, fmt.Errorf("rig check: %w", err)
 		}
-		if err := CheckRig(s, st); err != nil {
-			return nil, err
+		if !r.AllowRigDrift {
+			if err := CheckRig(s, st); err != nil {
+				return nil, err
+			}
+		}
+		if r.CaptureWrites {
+			wf = newWriteFilter(s, st)
 		}
 	}
 
@@ -185,12 +200,82 @@ func (r *Runner) Run(s *Scenario) (*Report, error) {
 				continue
 			}
 		}
-		rep.add(r.runCase(cs, chip, s.ForceSet))
+		rep.add(r.runCase(cs, chip, s.ForceSet, wf))
 	}
 	return rep, nil
 }
 
-func (r *Runner) runCase(cs Case, chip any, force bool) CaseResult {
+// writeFilter maps the mod's ReferenceIds to scenario ports and, when the
+// scenario declares ports, drops writes made to other devices. The write trace
+// records both script writes and the game's own writes; filtering to declared
+// ports keeps the comparison against the VM about the program under test. If
+// the scenario declares no ports, or the state has no ReferenceIds (an older
+// mod), all writes are kept with whatever port mapping is available.
+type writeFilter struct {
+	ports    map[string]bool
+	idToPort map[int64]string
+	filter   bool
+}
+
+func newWriteFilter(s *Scenario, st *State) *writeFilter {
+	wf := &writeFilter{ports: map[string]bool{}, idToPort: map[int64]string{}}
+	if s != nil {
+		for p := range s.Ports {
+			wf.ports[canonicalPort(p)] = true
+		}
+	}
+	if st != nil {
+		for _, d := range st.Devices {
+			port := canonicalPort(d.Port)
+			if d.ID != nil && *d.ID != 0 {
+				wf.idToPort[int64(*d.ID)] = port
+			}
+			for _, cn := range d.Channels {
+				if cn.Net != 0 {
+					wf.idToPort[int64(cn.Net)] = port + ":" + strconv.Itoa(cn.Port)
+				}
+			}
+		}
+	}
+	wf.filter = len(wf.ports) > 0 && len(wf.idToPort) > 0
+	return wf
+}
+
+func canonicalPort(p string) string {
+	p = strings.ToLower(strings.TrimSpace(p))
+	if p != "" && p[0] != 'd' && !strings.HasPrefix(p, "db") {
+		// Keep bare port numbers consistent with "dN" keys.
+		if _, err := strconv.Atoi(p); err == nil {
+			p = "d" + p
+		}
+	}
+	return p
+}
+
+func (wf *writeFilter) apply(ws []WriteRecord) []WriteRecord {
+	if wf == nil {
+		return nil
+	}
+	out := make([]WriteRecord, 0, len(ws))
+	for _, w := range ws {
+		if p, ok := wf.idToPort[w.ID]; ok {
+			w.Port = p
+		}
+		if wf.filter {
+			base := w.Port
+			if i := strings.IndexByte(base, ':'); i >= 0 {
+				base = base[:i]
+			}
+			if base == "" || !wf.ports[base] {
+				continue
+			}
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+func (r *Runner) runCase(cs Case, chip any, force bool, wf *writeFilter) CaseResult {
 	name := cs.Name
 	// env marks an error that came out of a client call: the rig, not the
 	// program, is at fault (review B28).
@@ -200,15 +285,24 @@ func (r *Runner) runCase(cs Case, chip any, force bool) CaseResult {
 
 	writes := make([]DeviceWrite, 0, len(cs.Set))
 	for k, v := range cs.Set {
-		port, logic, err := splitKey(k)
+		port, logic, slot, err := splitKeySlot(k)
 		if err != nil {
 			return env(err)
 		}
-		writes = append(writes, DeviceWrite{Port: port, Logic: logic, Value: v})
+		writes = append(writes, DeviceWrite{Port: port, Logic: logic, Slot: slot, Value: v})
 	}
 	if len(writes) > 0 {
 		if _, err := r.C.SetWrites(writes, chip, force); err != nil {
 			return env(err)
+		}
+	}
+
+	if r.CaptureWrites {
+		// Setup writes (set, push loaders, reset) also flow through
+		// SetLogicValue and land in the trace; clear after them so the case's
+		// sequence contains only what the chip wrote while it ran.
+		if _, err := r.C.Writes(true, 0); err != nil {
+			return env(fmt.Errorf("clear write trace: %w", err))
 		}
 	}
 
@@ -226,28 +320,35 @@ func (r *Runner) runCase(cs Case, chip any, force bool) CaseResult {
 	}
 
 	res := CaseResult{Name: name, Passed: true}
+	if r.CaptureWrites {
+		wr, err := r.C.Writes(false, 0)
+		if err != nil {
+			return env(fmt.Errorf("read write trace: %w", err))
+		}
+		res.Writes = wf.apply(wr.Writes)
+	}
 
 	if len(cs.Expect) > 0 {
 		reads := make([]DeviceRead, 0, len(cs.Expect))
 		for k := range cs.Expect {
-			port, logic, err := splitKey(k)
+			port, logic, slot, err := splitKeySlot(k)
 			if err != nil {
 				// A malformed key in the scenario file is a rig/config problem,
 				// not a codegen regression (review B28).
 				return CaseResult{Name: name, Err: err.Error(), Env: true}
 			}
-			reads = append(reads, DeviceRead{Port: port, Logic: logic})
+			reads = append(reads, DeviceRead{Port: port, Logic: logic, Slot: slot})
 		}
 		got, err := r.C.GetValues(reads, chip)
 		if err != nil {
 			return env(err)
 		}
 		for k, want := range cs.Expect {
-			port, logic, err := splitKey(k)
+			port, logic, slot, err := splitKeySlot(k)
 			if err != nil {
 				return CaseResult{Name: name, Err: err.Error(), Env: true}
 			}
-			normKey := port + "." + logic
+			normKey := deviceKey(port, logic, slot)
 			g, ok := got[normKey]
 			if !ok {
 				g, ok = got[k]
@@ -290,7 +391,7 @@ type DeviceRead struct {
 }
 
 // GetValues reads several device values in one round-trip, keyed by
-// "dN.Logic".
+// "dN.Logic" (or "dN.slot[i].Logic" for a slot read).
 func (c *Client) GetValues(reads []DeviceRead, chip any) (map[string]float64, error) {
 	args := map[string]any{"reads": reads}
 	if chip != nil {
@@ -300,6 +401,7 @@ func (c *Client) GetValues(reads []DeviceRead, chip any) (map[string]float64, er
 		Values []struct {
 			Port  string `json:"port"`
 			Logic string `json:"logic"`
+			Slot  *int   `json:"slot,omitempty"`
 			Value *Num   `json:"value"`
 		} `json:"values"`
 	}
@@ -307,13 +409,29 @@ func (c *Client) GetValues(reads []DeviceRead, chip any) (map[string]float64, er
 		return nil, err
 	}
 	out := make(map[string]float64, len(res.Values))
-	for _, v := range res.Values {
+	for i, v := range res.Values {
 		if v.Value == nil {
 			continue
 		}
-		out[v.Port+"."+v.Logic] = float64(*v.Value)
+		// The get response does not carry the slot in older mods; the reply is
+		// in request order, so fall back to the request's slot field.
+		slot := v.Slot
+		if slot == nil && i < len(reads) {
+			slot = reads[i].Slot
+		}
+		key := deviceKey(v.Port, v.Logic, slot)
+		out[key] = float64(*v.Value)
 	}
 	return out, nil
+}
+
+// deviceKey builds the normalized key used for GetValues results and scenario
+// expectations, including the slot accessor when present.
+func deviceKey(port, logic string, slot *int) string {
+	if slot != nil {
+		return port + ".slot[" + strconv.Itoa(*slot) + "]." + logic
+	}
+	return port + "." + logic
 }
 
 // CheckRig compares a scenario's declared ports with the chip's actual wiring
@@ -376,10 +494,49 @@ func splitKey(key string) (port, logic string, err error) {
 	return port, key[dot+1:], nil
 }
 
+// splitKeySlot parses "d1.Setting", "d1.slot[0].Occupied" or the same with a
+// bare port number. The returned slot is nil for a normal device logic key.
+func splitKeySlot(key string) (port, logic string, slot *int, err error) {
+	if i := strings.Index(strings.ToLower(key), ".slot["); i >= 0 {
+		portRaw := key[:i]
+		rest := key[i+len(".slot["):]
+		close := strings.IndexByte(rest, ']')
+		if close <= 0 {
+			return "", "", nil, fmt.Errorf("bad device key %q (want dN.slot[i].Logic)", key)
+		}
+		n, e := strconv.Atoi(rest[:close])
+		if e != nil || n < 0 {
+			return "", "", nil, fmt.Errorf("bad slot index in device key %q (want dN.slot[i].Logic)", key)
+		}
+		tail := rest[close+1:]
+		if len(tail) < 2 || tail[0] != '.' || tail[1:] == "" {
+			return "", "", nil, fmt.Errorf("bad device key %q (want dN.slot[i].Logic)", key)
+		}
+		if portRaw == "" {
+			return "", "", nil, fmt.Errorf("bad device key %q (want dN.slot[i].Logic)", key)
+		}
+		if portRaw[0] != 'd' && portRaw[0] != 'D' {
+			portRaw = "d" + portRaw
+		}
+		return portRaw, tail[1:], &n, nil
+	}
+	p, l, e := splitKey(key)
+	return p, l, nil, e
+}
+
+// SplitKeySlot exports splitKeySlot for callers (the CLI VM diff) that need
+// to evaluate scenario set/expect keys with slot accessors.
+func SplitKeySlot(key string) (port, logic string, slot *int, err error) {
+	return splitKeySlot(key)
+}
+
 func closeEnough(want, got float64) bool {
 	d := math.Abs(want - got)
 	return d <= 1e-6*math.Max(1, math.Abs(want))
 }
+
+// CloseEnough reports whether two values match within the scenario tolerance.
+func CloseEnough(want, got float64) bool { return closeEnough(want, got) }
 
 func fmtNum(v float64) string {
 	if v == math.Trunc(v) && math.Abs(v) < 1e15 {
@@ -387,3 +544,6 @@ func fmtNum(v float64) string {
 	}
 	return strconv.FormatFloat(v, 'g', -1, 64)
 }
+
+// FormatNum renders a number the way scenario Failure Want/Got strings do.
+func FormatNum(v float64) string { return fmtNum(v) }

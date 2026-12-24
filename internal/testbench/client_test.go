@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +38,19 @@ type fakeServer struct {
 	resets int
 	// setErr, when set, makes `set` answer with that protocol error.
 	setErr any
+	// traceErr, when set, is echoed as the trace result's `error`.
+	traceErr any
+	// lastPush remembers the args of the most recent push request.
+	lastPush map[string]any
+	// stepCount counts `step` commands.
+	stepCount int
+	// writeLog models the mod's device-write trace (`writes`). Set writes and
+	// run writes both record here, like ILogicable.SetLogicValue does in game.
+	writeLog []WriteRecord
+	writeSeq int64
+	// runWritesPlan is consumed one entry per `run` command: the writes that
+	// run should contribute to the trace.
+	runWritesPlan [][]WriteRecord
 }
 
 func startFake(t *testing.T) *fakeServer {
@@ -146,11 +160,19 @@ func (f *fakeServer) serve(conn net.Conn) {
 				}},
 			}})
 		case "push":
+			var a map[string]any
+			json.Unmarshal(req.Args, &a)
 			f.mu.Lock()
 			ce := f.compileErr
+			f.lastPush = a
 			f.mu.Unlock()
+			chunks := 0
+			if l, ok := a["loaders"].([]any); ok {
+				chunks = len(l)
+			}
 			res := map[string]any{
 				"chip": map[string]any{"name": "TestChip"}, "lines": 3,
+				"loaders": chunks, "loaderOps": 7,
 			}
 			if ce != nil {
 				res["compileError"] = ce
@@ -170,7 +192,22 @@ func (f *fakeServer) serve(conn net.Conn) {
 			json.Unmarshal(req.Args, &a)
 			f.mu.Lock()
 			for _, wr := range a.Writes {
-				f.values[wr.Port+"."+wr.Logic] = wr.Value
+				key := fakeValueKey(wr.Port, wr.Logic, wr.Slot)
+				f.values[key] = wr.Value
+				id := fakeDeviceID(wr.Port)
+				if wr.ID != nil {
+					id = int64(*wr.ID)
+				}
+				slot := -1
+				if wr.Slot != nil {
+					slot = *wr.Slot
+				}
+				f.writeSeq++
+				val := Num(wr.Value)
+				f.writeLog = append(f.writeLog, WriteRecord{
+					Seq: f.writeSeq, ID: id, Device: wr.Port, Logic: wr.Logic,
+					Slot: slot, Value: &val,
+				})
 			}
 			f.mu.Unlock()
 			send(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{"applied": len(a.Writes)}})
@@ -182,31 +219,100 @@ func (f *fakeServer) serve(conn net.Conn) {
 			f.mu.Lock()
 			vals := make([]map[string]any, 0, len(a.Reads))
 			for _, rd := range a.Reads {
-				v := f.values[rd.Port+"."+rd.Logic]
-				vals = append(vals, map[string]any{"port": rd.Port, "logic": rd.Logic, "value": v})
+				v := f.values[fakeValueKey(rd.Port, rd.Logic, rd.Slot)]
+				item := map[string]any{"port": rd.Port, "logic": rd.Logic, "value": v}
+				if rd.Slot != nil {
+					item["slot"] = *rd.Slot
+				}
+				vals = append(vals, item)
 			}
 			f.mu.Unlock()
 			send(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{"values": vals}})
+		case "writes":
+			var a struct {
+				Clear bool `json:"clear"`
+				From  int  `json:"from"`
+			}
+			json.Unmarshal(req.Args, &a)
+			f.mu.Lock()
+			from := a.From
+			if from < 0 {
+				from = 0
+			}
+			if from > len(f.writeLog) {
+				from = len(f.writeLog)
+			}
+			ws := make([]WriteRecord, len(f.writeLog)-from)
+			copy(ws, f.writeLog[from:])
+			count := len(f.writeLog)
+			if a.Clear {
+				f.writeLog = nil
+			}
+			f.mu.Unlock()
+			send(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{
+				"writes": ws, "count": count,
+			}})
 		case "run":
 			f.mu.Lock()
 			re := f.runErr
+			if len(f.runWritesPlan) > 0 {
+				plan := f.runWritesPlan[0]
+				f.runWritesPlan = f.runWritesPlan[1:]
+				for _, wr := range plan {
+					f.writeSeq++
+					wr.Seq = f.writeSeq
+					f.writeLog = append(f.writeLog, wr)
+				}
+			}
 			f.mu.Unlock()
 			res := map[string]any{"ticks": 1, "line": 1}
 			if re != nil {
 				res["error"] = re
 			}
 			send(map[string]any{"id": req.ID, "ok": true, "result": res})
+		case "step":
+			var a struct {
+				Mode string `json:"mode"`
+			}
+			json.Unmarshal(req.Args, &a)
+			f.mu.Lock()
+			f.stepCount++
+			paused := f.paused
+			f.mu.Unlock()
+			if a.Mode == "step" && !paused {
+				send(map[string]any{"id": req.ID, "ok": false, "error": map[string]any{
+					"code": "not-paused", "message": "mode step requires a paused world",
+				}})
+				break
+			}
+			send(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{"ticks": 1, "line": 1}})
+		case "trace":
+			f.mu.Lock()
+			te := f.traceErr
+			f.mu.Unlock()
+			res := map[string]any{"steps": 1, "hitCount": 0, "hits": []any{}}
+			if te != nil {
+				res["error"] = te
+			}
+			send(map[string]any{"id": req.ID, "ok": true, "result": res})
 		case "state":
+			f.mu.Lock()
+			paused := f.paused
+			f.mu.Unlock()
 			send(map[string]any{"id": req.ID, "ok": true, "result": map[string]any{
-				"chip": map[string]any{"name": "TestChip"},
+				"chip":   map[string]any{"name": "TestChip"},
+				"paused": paused,
 				// r5 is the protocol's null ("never written"/quiet NaN), and r6/r7
 				// are the game serializer's non-finite spellings.
 				"registers": map[string]any{"r0": 105, "sp": 4, "r5": nil, "r6": "NaN", "r7": "Infinity"},
+				"program":   map[string]any{"lines": 37, "current": 13},
+				"errors":    map[string]any{"code": "", "compilation": false, "line": -1, "lineText": ""},
 				// The wiring the scenarios declare, so the rig preflight passes.
+				// Ids let the write-trace filter map ReferenceIds back to ports.
 				"devices": []map[string]any{
-					{"port": "d0", "prefab": "StructureConsoleLED1x3", "name": "LED"},
-					{"port": "d1", "prefab": "StructureLogicDial", "name": "Dial"},
-					{"port": "d3", "prefab": "StructureLogicMemory", "name": "Mem"},
+					{"port": "d0", "prefab": "StructureConsoleLED1x3", "name": "LED", "id": 100},
+					{"port": "d1", "prefab": "StructureLogicDial", "name": "Dial", "id": 101},
+					{"port": "d3", "prefab": "StructureLogicMemory", "name": "Mem", "id": 103},
 				},
 			}})
 		case "hud":
@@ -224,6 +330,25 @@ func (f *fakeServer) serve(conn net.Conn) {
 			send(map[string]any{"id": req.ID, "ok": false, "error": map[string]any{"code": "bad-request", "message": "unknown " + req.Cmd}})
 		}
 	}
+}
+
+func fakeDeviceID(port string) int64 {
+	switch port {
+	case "d0":
+		return 100
+	case "d1":
+		return 101
+	case "d3":
+		return 103
+	}
+	return 0
+}
+
+func fakeValueKey(port, logic string, slot *int) string {
+	if slot != nil {
+		return port + ".slot[" + strconv.Itoa(*slot) + "]." + logic
+	}
+	return port + "." + logic
 }
 
 func dialFake(t *testing.T) (*Client, *fakeServer) {
@@ -318,6 +443,20 @@ func TestClientSetGetRunState(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 
+	// Slot writes and reads keep the slot accessor end to end.
+	slot := 2
+	n, err = c.SetWrites([]DeviceWrite{{Port: "d1", Logic: "Occupied", Slot: &slot, Value: 1}}, nil, false)
+	if err != nil || n != 1 {
+		t.Fatalf("set slot: n=%d err=%v", n, err)
+	}
+	got, err = c.GetValues([]DeviceRead{{Port: "d1", Logic: "Occupied", Slot: &slot}}, nil)
+	if err != nil {
+		t.Fatalf("get slot: %v", err)
+	}
+	if got["d1.slot[2].Occupied"] != 1 {
+		t.Fatalf("slot got %v", got)
+	}
+
 	if _, err := c.Run(5, nil); err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -327,6 +466,112 @@ func TestClientSetGetRunState(t *testing.T) {
 	}
 	if v := st.Registers["r0"]; v == nil || float64(*v) != 105 {
 		t.Fatalf("registers: %+v", st.Registers)
+	}
+}
+
+func TestClientWritesTrace(t *testing.T) {
+	c, f := dialFake(t)
+	if _, err := c.SetWrites([]DeviceWrite{{Port: "d1", Logic: "Setting", Value: 10}}, nil, false); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	wr, err := c.Writes(false, 0)
+	if err != nil {
+		t.Fatalf("writes: %v", err)
+	}
+	if len(wr.Writes) != 1 || wr.Writes[0].Logic != "Setting" || wr.Writes[0].Value == nil || float64(*wr.Writes[0].Value) != 10 || wr.Writes[0].Slot != -1 {
+		t.Fatalf("writes = %+v", wr.Writes)
+	}
+	if wr.Writes[0].ID != 101 || wr.Writes[0].Device != "d1" {
+		t.Fatalf("write target = %+v", wr.Writes[0])
+	}
+
+	// clear returns the existing log and empties it.
+	cleared, err := c.Writes(true, 0)
+	if err != nil || len(cleared.Writes) != 1 || cleared.Count != 1 {
+		t.Fatalf("clear = %+v err=%v", cleared, err)
+	}
+	again, err := c.Writes(false, 0)
+	if err != nil || len(again.Writes) != 0 {
+		t.Fatalf("after clear = %+v err=%v", again, err)
+	}
+
+	// A run contributes script writes to the trace.
+	f.mu.Lock()
+	f.runWritesPlan = [][]WriteRecord{{{
+		ID: 100, Device: "d0", Logic: "Setting", Slot: -1, Value: numPtr(7),
+	}}}
+	f.mu.Unlock()
+	if _, err := c.Run(1, nil); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	wr, err = c.Writes(false, 0)
+	if err != nil {
+		t.Fatalf("writes after run: %v", err)
+	}
+	if len(wr.Writes) != 1 || wr.Writes[0].ID != 100 || wr.Writes[0].Logic != "Setting" {
+		t.Fatalf("writes after run = %+v", wr.Writes)
+	}
+}
+
+func numPtr(v float64) *Num {
+	n := Num(v)
+	return &n
+}
+
+func TestScenarioCaptureWrites(t *testing.T) {
+	c, f := dialFake(t)
+	f.mu.Lock()
+	f.runWritesPlan = [][]WriteRecord{
+		{{
+			ID: 100, Device: "LED", Logic: "Setting", Slot: -1, Value: numPtr(1),
+		}, {
+			// Wired to d1, which this scenario does not declare: filtered out.
+			ID: 101, Device: "Dial", Logic: "Setting", Slot: -1, Value: numPtr(2),
+		}, {
+			// Not wired to any scenario port (a game-own write): filtered out.
+			ID: 999, Device: "Other", Logic: "On", Slot: -1, Value: numPtr(1),
+		}},
+	}
+	f.mu.Unlock()
+	sc := &Scenario{
+		Program: "x.icg",
+		Ports:   map[string]string{"d0": "LED"},
+		Cases: []Case{{
+			Name: "one", Set: map[string]float64{"d1.Setting": 10}, Run: 1,
+			Expect: map[string]float64{"d1.Setting": 10},
+		}},
+	}
+	rep, err := (&Runner{C: c, Code: "yield", CaptureWrites: true}).Run(sc)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if rep.Passed != 1 || len(rep.Cases) != 1 {
+		t.Fatalf("report: %+v", rep)
+	}
+	got := rep.Cases[0].Writes
+	if len(got) != 1 {
+		t.Fatalf("filtered writes = %+v, want only d0", got)
+	}
+	if got[0].Port != "d0" || got[0].Logic != "Setting" || got[0].Value == nil || float64(*got[0].Value) != 1 {
+		t.Fatalf("write = %+v", got[0])
+	}
+}
+
+func TestScenarioSlotSetRead(t *testing.T) {
+	c, _ := dialFake(t)
+	sc := &Scenario{
+		Program: "x.icg",
+		Cases: []Case{{
+			Name: "slot", Set: map[string]float64{"d1.slot[2].Occupied": 1}, Run: 1,
+			Expect: map[string]float64{"d1.slot[2].Occupied": 1},
+		}},
+	}
+	rep, err := (&Runner{C: c, Code: "yield"}).Run(sc)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if rep.Passed != 1 || rep.Failed != 0 {
+		t.Fatalf("slot set/expect failed: %+v", rep)
 	}
 }
 
@@ -507,11 +752,90 @@ func TestStrayErrorResponseIsSurfaced(t *testing.T) {
 			if !strings.Contains(e.Error(), "malformed request line") {
 				t.Errorf("stray error = %v", e)
 			}
+			// A successful matched response clears the stale stray error.
+			if _, err := c.Ping(); err != nil {
+				t.Fatalf("ping: %v", err)
+			}
+			if e := c.StrayError(); e != nil {
+				t.Errorf("stray error not cleared after a successful response: %v", e)
+			}
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("the id-less error response was dropped")
+}
+
+// State must decode the documented paused/program.current/errors fields.
+func TestStateDecodesPausedProgramAndErrors(t *testing.T) {
+	c, _ := dialFake(t)
+	st, err := c.State(nil, false, nil)
+	if err != nil {
+		t.Fatalf("state: %v", err)
+	}
+	if !st.Paused {
+		t.Error("State.Paused was not decoded")
+	}
+	if st.Program == nil || st.Program.Lines != 37 || st.Program.Current != 13 {
+		t.Errorf("State.Program = %+v, want lines=37 current=13", st.Program)
+	}
+	if st.Errors == nil || st.Errors.Code != "" || st.Errors.Line != -1 || st.Errors.Compilation {
+		t.Errorf("State.Errors = %+v, want empty error with line=-1", st.Errors)
+	}
+}
+
+// Step uses the `step` alias with mode:"step" and decodes trace/run errors.
+func TestStepAndTraceErrors(t *testing.T) {
+	c, f := dialFake(t)
+	res, err := c.Step(2, nil)
+	if err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if res.Ticks != 1 {
+		t.Errorf("step ticks = %d", res.Ticks)
+	}
+	f.mu.Lock()
+	steps := f.stepCount
+	paused := f.paused
+	f.paused = false
+	f.traceErr = map[string]any{"code": "StackUnderFlow", "compilation": false, "line": 2}
+	f.mu.Unlock()
+	if steps != 1 {
+		t.Errorf("stepCount = %d, want 1", steps)
+	}
+	if !paused {
+		t.Error("fake should start paused so step succeeds")
+	}
+	// mode:"step" while unpaused must surface the mod's not-paused error.
+	if _, err := c.Step(1, nil); err == nil || !strings.Contains(err.Error(), "not-paused") {
+		t.Errorf("step while unpaused error = %v, want not-paused", err)
+	}
+	tr, err := c.Trace(5, nil)
+	if err != nil {
+		t.Fatalf("trace: %v", err)
+	}
+	if tr.Error == nil || tr.Error.Code != "StackUnderFlow" || tr.Error.Line != 2 {
+		t.Errorf("trace error = %+v", tr.Error)
+	}
+}
+
+// PushOpts passes the optional reset flag and decodes the documented fields.
+func TestPushResetAndLoaders(t *testing.T) {
+	c, f := dialFake(t)
+	reset := false
+	res, err := c.PushOpts("yield", []string{"put db 0 1"}, nil, &reset)
+	if err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if res.LoaderChunks != 1 || res.Loaders != 7 {
+		t.Errorf("push loaders = %d chunks / %d ops, want 1 / 7", res.LoaderChunks, res.Loaders)
+	}
+	f.mu.Lock()
+	gotReset, ok := f.lastPush["reset"].(bool)
+	f.mu.Unlock()
+	if !ok || gotReset {
+		t.Errorf("push reset arg = %v (present=%v), want false", f.lastPush["reset"], ok)
+	}
 }
 
 // A request that cannot even be encoded must not leak its pending slot
@@ -631,6 +955,41 @@ func TestSplitKey(t *testing.T) {
 		}
 		if err != nil || port != tc.port || logic != tc.logic {
 			t.Errorf("%q: got %q/%q err=%v", tc.in, port, logic, err)
+		}
+	}
+}
+
+func TestSplitKeySlot(t *testing.T) {
+	for _, tc := range []struct {
+		in, port, logic string
+		slot            int
+		hasSlot         bool
+		wantErr         bool
+	}{
+		{"d1.Setting", "d1", "Setting", 0, false, false},
+		{"2.slot[0].Occupied", "d2", "Occupied", 0, true, false},
+		{"d2.slot[3].Occupied", "d2", "Occupied", 3, true, false},
+		{"d2.slot[].Occupied", "", "", 0, false, true},
+		{"d2.slot[-1].Occupied", "", "", 0, false, true},
+		{"d2.slot[0]", "", "", 0, false, true},
+		{"d2.slot[0].", "", "", 0, false, true},
+	} {
+		port, logic, slot, err := splitKeySlot(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("%q: expected error", tc.in)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", tc.in, err)
+			continue
+		}
+		if port != tc.port || logic != tc.logic {
+			t.Errorf("%q: got %q/%q, want %q/%q", tc.in, port, logic, tc.port, tc.logic)
+		}
+		if (slot != nil) != tc.hasSlot || (slot != nil && *slot != tc.slot) {
+			t.Errorf("%q: slot = %v, want %d (has=%v)", tc.in, slot, tc.slot, tc.hasSlot)
 		}
 	}
 }

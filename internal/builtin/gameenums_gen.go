@@ -169,6 +169,7 @@ var GameEnums = map[string]map[string]int64{
 	"LogicType": {
 		"Acceleration":                       216,
 		"Activate":                           9,
+		"Advance":                            361,
 		"AirRelease":                         75,
 		"AlignmentError":                     243,
 		"Altitude":                           269,
@@ -469,7 +470,9 @@ var GameEnums = map[string]map[string]int64{
 		"Setpoint":                           278,
 		"Setting":                            12,
 		"SettingInput":                       91,
+		"SettingInput2":                      359,
 		"SettingOutput":                      92,
+		"SettingOutput2":                     360,
 		"SignalID":                           87,
 		"SignalStrength":                     86,
 		"Sites":                              260,

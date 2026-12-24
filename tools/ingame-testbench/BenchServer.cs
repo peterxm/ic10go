@@ -35,10 +35,30 @@ namespace Ic10Go.Testbench
             _plugin = plugin;
         }
 
+        /// <summary>
+        /// Resolves the configured bind address. "localhost" maps to IPv4
+        /// loopback, and only loopback addresses are accepted: the testbench is
+        /// a local development tool and must never listen on a LAN/public
+        /// interface.
+        /// </summary>
+        private static IPAddress ResolveBindAddress(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return IPAddress.Loopback;
+            host = host.Trim();
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+                return IPAddress.Loopback;
+            IPAddress ip;
+            if (!IPAddress.TryParse(host, out ip))
+                throw new ArgumentException("testbench host must be \"localhost\" or a loopback IP (127.0.0.1 / ::1): " + host);
+            if (!IPAddress.IsLoopback(ip))
+                throw new ArgumentException("testbench host must be loopback only (refusing \"" + host + "\")");
+            return ip;
+        }
+
         public void Start()
         {
             _running = true;
-            _listener = new TcpListener(IPAddress.Parse(_host), _port);
+            _listener = new TcpListener(ResolveBindAddress(_host), _port);
             _listener.Start();
             var t = new Thread(AcceptLoop) { IsBackground = true, Name = "ic10go-testbench-accept" };
             t.Start();
@@ -57,11 +77,24 @@ namespace Ic10Go.Testbench
 
         private void AcceptLoop()
         {
+            int backoffMs = 100;
             while (_running)
             {
                 TcpClient tcp;
-                try { tcp = _listener.AcceptTcpClient(); }
-                catch { if (!_running) return; continue; }
+                try
+                {
+                    tcp = _listener.AcceptTcpClient();
+                    backoffMs = 100; // successful accept resets the error backoff
+                }
+                catch
+                {
+                    if (!_running) return;
+                    // A persistent listener error must not spin a core at 100%:
+                    // back off exponentially up to 2s, then retry until stopped.
+                    try { Thread.Sleep(backoffMs); } catch { }
+                    backoffMs = Math.Min(2000, backoffMs * 2);
+                    continue;
+                }
                 var client = new Client(this, tcp);
                 lock (_clientsLock) _clients.Add(client);
                 client.Start();
@@ -94,14 +127,23 @@ namespace Ic10Go.Testbench
             {
                 _plugin.RunOnMain(() =>
                 {
-                    try { result = _plugin.Dispatch(cmd, args); }
-                    catch (BenchError e) { error = e; }
-                    catch (Exception e)
+                    // Some commands (client-mode `push`) defer their completion a
+                    // few frames to wait for the host without blocking the Unity
+                    // main thread; Dispatch calls this callback when done.
+                    _plugin.Dispatch(cmd, args, (res, err) =>
                     {
-                        error = new BenchError("internal", e.Message);
-                        Debug.LogError("[" + TestbenchPlugin.ModId + "] " + cmd + " threw: " + e);
-                    }
-                    finally { done.Set(); }
+                        result = res;
+                        if (err is BenchError be)
+                        {
+                            error = be;
+                        }
+                        else if (err != null)
+                        {
+                            error = new BenchError("internal", err.Message);
+                            Debug.LogError("[" + TestbenchPlugin.ModId + "] " + cmd + " threw: " + err);
+                        }
+                        try { done.Set(); } catch (ObjectDisposedException) { /* timed out */ }
+                    });
                 });
                 if (!done.Wait(TimeSpan.FromSeconds(60)))
                     return Error(id, "timeout", "command timed out on the main thread");

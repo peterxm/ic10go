@@ -923,7 +923,7 @@ func callContext(text string, off int) (string, int, int, bool) {
 func signatureHelpFor(text string, pos lspPosition) any {
 	off := posToOffset(text, pos)
 	name, active, _, ok := callContext(text, off)
-	if !ok || strings.Contains(name, ".") {
+	if !ok {
 		return nil
 	}
 	label, params := signatureFor(text, off, name)
@@ -940,21 +940,86 @@ func signatureHelpFor(text string, pos lspPosition) any {
 	}
 }
 
+// signatureParamRanges derives ParameterInformation labels (ranges inside the
+// full signature label) from a docs signature such as
+// `batch.write(typeHash, logic, value)`.
+func signatureParamRanges(label string) []any {
+	open := strings.IndexByte(label, '(')
+	close := strings.LastIndexByte(label, ')')
+	if open < 0 || close <= open {
+		return nil
+	}
+	inner := label[open+1 : close]
+	if strings.TrimSpace(inner) == "" {
+		return nil
+	}
+	var out []any
+	start := 0
+	flush := func(end int) {
+		a, b := start, end
+		for a < b && (inner[a] == ' ' || inner[a] == '\t') {
+			a++
+		}
+		for b > a && (inner[b-1] == ' ' || inner[b-1] == '\t') {
+			b--
+		}
+		if b > a {
+			out = append(out, map[string]any{
+				"label": [2]int{open + 1 + a, open + 1 + b},
+			})
+		}
+	}
+	depth := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				flush(i)
+				start = i + 1
+			}
+		}
+	}
+	flush(len(inner))
+	return out
+}
+
 func signatureFor(text string, off int, name string) (string, []any) {
+	if i := strings.IndexByte(name, '.'); i > 0 {
+		recv, method := name[:i], name[i+1:]
+		var d builtin.Doc
+		var ok bool
+		switch recv {
+		case "batch":
+			d, ok = builtin.BatchDocs[method]
+		case "sorter":
+			d, ok = builtin.SorterDocs[method]
+		case "printer":
+			d, ok = builtin.PrinterDocs[method]
+		}
+		if !ok || d.Signature == "" {
+			return "", nil
+		}
+		return d.Signature, signatureParamRanges(d.Signature)
+	}
 	if tree := parseText(text); tree != nil {
 		for _, d := range declsAtOffset(tree, off) {
 			if f, ok := d.(*ast.FuncDecl); ok && f.Name.Name == name {
 				var parts []string
 				var params []any
-				for i, p := range f.Params {
-					parts = append(parts, p.Name.Name+" "+p.Type)
-					start := 0
-					for j := 0; j < i; j++ {
-						start += len(parts[j]) + 2
-					}
+				pos := len(name) + 1
+				for _, p := range f.Params {
+					part := p.Name.Name + " " + p.Type
+					parts = append(parts, part)
 					params = append(params, map[string]any{
-						"label": [2]int{start, start + len(p.Name.Name+" "+p.Type)},
+						"label": [2]int{pos, pos + len(part)},
 					})
+					pos += len(part) + 2
 				}
 				label := name + "(" + strings.Join(parts, ", ") + ")"
 				if f.Result != "" {
@@ -964,12 +1029,16 @@ func signatureFor(text string, off int, name string) (string, []any) {
 			}
 		}
 	}
+	if d, ok := builtin.Docs[name]; ok && d.Signature != "" {
+		return d.Signature, signatureParamRanges(d.Signature)
+	}
 	if f, ok := builtin.Funcs[name]; ok {
 		var parts []string
 		for i := 0; i < f.Args; i++ {
 			parts = append(parts, fmt.Sprintf("arg%d", i+1))
 		}
-		return name + "(" + strings.Join(parts, ", ") + ")", nil
+		label := name + "(" + strings.Join(parts, ", ") + ")"
+		return label, signatureParamRanges(label)
 	}
 	return "", nil
 }
@@ -1316,30 +1385,52 @@ func (s *Server) inlayHint(w *bufio.Writer, id json.RawMessage, params json.RawM
 				"kind":     2, // Type
 			})
 		}
+		// Top-level data tables are not part of DeclTypes; annotate them too.
+		for _, d := range flatDecls(tree.Decls) {
+			if dd, ok := d.(*ast.DataDecl); ok {
+				hints = append(hints, map[string]any{
+					"position": offsetToLSP(text, dd.Name.Pos().Offset+len(dd.Name.Name)),
+					"label":    ": data",
+					"kind":     2, // Type
+				})
+			}
+		}
 	}
 
 	// Budget hint at the end of the file.
 	name := p.TextDocument.URI
-	opts := ic10.Options{}
+	opts := s.compileOpts()
 	if fp := fileURIToPath(p.TextDocument.URI); fp != "" {
 		name = fp
 		opts.Imports = true
-		opts.LibDirs = s.libDirs
 	}
 	code, diags, err := ic10.CompileWithOptions(name, []byte(text), opts)
 	if err == nil && !diags.HasErrors() {
 		st := ic10.StatsOf(code)
 		lim := ic10.LimitsFor(opts)
-		label := fmt.Sprintf("  IC10: %d/%d 行 · %d/%d 字节 · %d/%d 寄存器", st.Lines, lim.Lines, st.Bytes, lim.Bytes, st.RegsUsed, 16)
+		var label string
+		if s.zh {
+			label = fmt.Sprintf("  IC10: %d/%d 行 · %d/%d 字节 · %d/%d 寄存器", st.Lines, lim.Lines, st.Bytes, lim.Bytes, st.RegsUsed, 16)
+		} else {
+			label = fmt.Sprintf("  IC10: %d/%d lines · %d/%d bytes · %d/%d regs", st.Lines, lim.Lines, st.Bytes, lim.Bytes, st.RegsUsed, 16)
+		}
 		if base, size, _, _ := ic10.DataStats(name, []byte(text), opts); base >= 0 {
 			label += fmt.Sprintf(" · data %d..%d", base, base+size-1)
 		}
 		if depth, unbounded, derr := ic10.MaxStackDepth(name, []byte(text), opts); derr == nil {
 			switch {
 			case unbounded:
-				label += " · 栈 无界"
+				if s.zh {
+					label += " · 栈 无界"
+				} else {
+					label += " · stack unbounded"
+				}
 			case depth > 0:
-				label += fmt.Sprintf(" · 栈 %d", depth)
+				if s.zh {
+					label += fmt.Sprintf(" · 栈 %d", depth)
+				} else {
+					label += fmt.Sprintf(" · stack %d", depth)
+				}
 			}
 		}
 		lastLine := strings.Count(text, "\n")
@@ -1485,7 +1576,7 @@ func (s *Server) publishStats(w *bufio.Writer, uri, text string, compiled ic10.R
 	tickLimit := tick.DefaultLimit
 	tickCost, tickExceeds := 0, false
 	var tickLoops []map[string]any
-	analyzeTick := func(code string, lineMap []int) {
+	analyzeTick := func(code string, lineMap []int, chip string) {
 		rep, err := tick.AnalyzeOpts(code, tick.Options{Limit: tickLimit, LineMap: lineMap})
 		if err != nil {
 			return
@@ -1499,23 +1590,30 @@ func (s *Server) publishStats(w *bufio.Writer, uri, text string, compiled ic10.R
 			}
 		}
 		for _, lp := range rep.Loops {
-			tickLoops = append(tickLoops, map[string]any{
+			entry := map[string]any{
 				"source":  lp.Source,
 				"body":    lp.Body,
 				"bodyMin": lp.BodyMin,
 				"trips":   lp.Trips,
 				"spans":   lp.Spans,
-			})
+			}
+			if chip != "" {
+				entry["chip"] = chip
+			}
+			tickLoops = append(tickLoops, entry)
 		}
 	}
-	analyzeTick(compiled.Code, compiled.LineMap)
 	if multi {
+		// The top-level result mirrors chips[0], so analysing both it and all
+		// chips would duplicate chip 0's loops. Analyse each chip once, labelled.
 		for _, ch := range compiled.Chips {
-			analyzeTick(ch.Code, ch.LineMap)
+			analyzeTick(ch.Code, ch.LineMap, ch.Name)
 		}
+	} else {
+		analyzeTick(compiled.Code, compiled.LineMap, "")
 	}
 
-	limits := ic10.LimitsFor(ic10.Options{})
+	limits := ic10.LimitsFor(s.compileOpts())
 	payload := map[string]any{
 		"uri":         uri,
 		"lines":       st.Lines,
@@ -1539,11 +1637,10 @@ func (s *Server) publishStats(w *bufio.Writer, uri, text string, compiled ic10.R
 	if !multi {
 		// Follow imports and library dirs so the budget reflects the real build.
 		statsName := uri
-		statsOpts := ic10.Options{}
+		statsOpts := s.compileOpts()
 		if fp := fileURIToPath(uri); fp != "" {
 			statsName = fp
 			statsOpts.Imports = true
-			statsOpts.LibDirs = s.libDirs
 		}
 		if rep, err := ic10.Size(statsName, []byte(text), statsOpts); err == nil {
 			stack := rep.Stack
@@ -1985,7 +2082,7 @@ func tickLoopList(units []tickUnit, uri string, zh bool) []lspDiagnostic {
 // IC10 document, so the editor status bar / hover works for .ic/.ic10 too.
 func (s *Server) publishNativeStats(w *bufio.Writer, uri, text string) {
 	st := ic10.StatsOf(text)
-	limits := ic10.LimitsFor(ic10.Options{})
+	limits := ic10.LimitsFor(s.compileOpts())
 	tickLimit := tick.DefaultLimit
 	tickCost, tickExceeds := 0, false
 	var tickLoops []map[string]any

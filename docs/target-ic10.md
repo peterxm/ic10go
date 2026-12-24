@@ -83,7 +83,7 @@
 
 > `--rel-jump` 把跳转改为相对形式（`jr` / `br*`）以省字节，但**逐条比较**：
 > 只有相对形式严格更短时才用（`br*`/`jr` 多一个 `r`，负偏移多一个 `-`，小程序的
-> 绝对行号往往更短）。相对基准（相对当前行还是下一行）需真机验证，默认关闭。
+> 绝对行号往往更短）。相对偏移基准已真机验证为“本行（0 基）+ 偏移”，默认关闭。
 > 近似比较在条件中会融合为 `bap/bna/bapz/bnaz`；`if cond { call L }` 会融合为
 > 单条 `b<cond>al`。
 
@@ -230,8 +230,8 @@ NameHash  ...
 
 > 完整表由 `go run ./tools/genenums` 从游戏 `Assembly-CSharp.dll` 生成到
 > `internal/builtin/gameenums_gen.go`，`LogicTypes` 在 init 时由它派生，不再手工
-> 维护（见 §5.8）。当前对齐 **357 项**（去 `None`）。
-> **生成版本：Stationeers Hotfix `v0.2.6428.27798`**。
+> 维护（见 §5.8）。当前对齐 **360 项**（去 `None`）。
+> **生成版本：Stationeers `v0.2.6437.27829`**。
 
 ### 5.3 槽位类型表
 
@@ -244,7 +244,7 @@ On  Open  PrefabHash  SeedingRatio  SortingClass  TotalSlots  Volume
 ```
 
 > 同样由 `gameenums_gen.go` 派生，对齐 **32 项**（去 `None`），见 §5.8。
-> **生成版本：Stationeers Hotfix `v0.2.6428.27798`**。
+> **生成版本：Stationeers `v0.2.6437.27829`**。
 
 ### 5.4 批量模式
 
@@ -324,7 +324,7 @@ On  Open  PrefabHash  SeedingRatio  SortingClass  TotalSlots  Volume
 
 ### 5.6 预制体 / 指令表
 
-除枚举外，编译器/编辑器还带两张游戏数据表（`internal/builtin`，非编译输出）：
+除枚举外，编译器/编辑器还带三类游戏数据表（`internal/builtin`，非编译输出）：
 
 - **`Prefabs` / `PrefabByHash`**：2000+ 预制体名 → 显示标题；hash 即 `Hash(name)`。
   用于 `hash("…")` / `HASH("…")` 补全、hash 型实参的预制体补全、数字 hash 反查与 Wiki 文档链接。
@@ -332,7 +332,7 @@ On  Open  PrefabHash  SeedingRatio  SortingClass  TotalSlots  Volume
   在 init 时从游戏本地化覆盖。用于 `.ic`/`.ic10` 的补全、悬停与未知指令诊断。
 - **`DeviceCatalog`**：游戏内扫描得到的「预制体 → 可读写 logic type + 槽位属性」。
   编辑器用它把 `all(Prefab).` 的候选收窄成**该预制体自己的属性**；为空时退回全部
-  logic type（默认仓库里为空，见下）。
+  logic type（仓库已嵌入由 `tools/ingame-exporter` 导出的目录，见 [`device-catalog.md`](device-catalog.md)）。
 
 > 数据源：`tools/gengamedata` 读取游戏的
 > `rocketstation_Data/StreamingAssets/Language/english.xml`：`RecordThing` /
@@ -455,9 +455,6 @@ j 1
 > 停机，而是保留为运行时指令（`div` / `mod` / `sqrt` …）并告警（见 `spec.md` §8.6）；
 > `--nan-safe` 时才避免对可能为 NaN 的 ordering 比较取反。
 
-- `jr` 相对跳转的基准行（当前行 vs 下一行）。
-- 绝对行号是否从 0 开始、空行/标签是否计数。
-- `HASH()` 的 CRC-32 变体与编码。
 - 位运算的整数宽度与符号处理。
 - `select` 对 NaN 的行为。
 - 浮点常量在源码中的最大有效位数（double 约 17 位）。

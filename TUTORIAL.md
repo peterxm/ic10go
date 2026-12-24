@@ -227,7 +227,7 @@ if d3.Ratio < HALF { d4.On = 1 }
 ```
 
 - 温度后缀 `c`（摄氏）、`f`（华氏）、`k`（开尔文，可省略）大小写均可，基准单位**开尔文**。
-- 压力后缀 `Pa`、`kPa`（基准）、`MPa`、`bar`、`psi`，基准单位**千帕**。
+- 压力后缀 `Pa`、`kPa`（基准）、`MPa`、`GPa`、`bar`、`psi`，基准单位**千帕**。
 - 功率后缀 `W`（基准）、`kW`、`MW`，基准单位**瓦**。
 - 时间后缀 `ms`、`s`（基准）、`min`、`h`，基准单位**秒**。
 - 比例后缀 `%` / `pct`，`50%` = `0.5`。
@@ -243,10 +243,10 @@ if d3.Ratio < HALF { d4.On = 1 }
 
 ### 5.3 函数在编译期展开
 
-`.icg` 的函数只是**编译期抽象**，编译后不存在函数边界：会被内联，或对多次调用的叶子函数编译成 `jal` 子程序（由编译器按体积取短）。因此：
+`.icg` 的函数是编译期抽象：会被内联，或把多次调用的函数（叶子与非叶子都可）外提成 `jal`/`j ra` 子程序，由编译器按体积取短；外提调用会有真实的跳转/返回开销，但能节省重复代码行数。因此：
 
 - **不支持递归**（编译器会报错）。
-- 函数本身没有调用开销，可以放心拆小函数让代码更好读。
+- 小函数可放心拆；重复调用的大函数可能被外提为子程序。
 
 ### 5.4 输出不可读是故意的
 
@@ -278,7 +278,7 @@ const (
 )
 ```
 
-顶层只允许 `const` 与 `data`（v0.1 没有可变全局变量）。
+顶层只允许 `const`、`data`、`func`、`chip`/`bus`/`use` 与 `import`；不提供可变全局变量。
 
 也可以给**设备端口**起别名，方便记住 7 个端口各接了什么（编译期消解，不占寄存器）：
 
@@ -552,7 +552,7 @@ func main() {
         yield()
         ore := d1.Setting
         db.Setting = RecipeDisplay[ore-1]   // -> get(db, base + ore - 1)
-        heat = RecipeHeat[ore-1]
+        heat := RecipeHeat[ore-1]
     }
 }
 ```
@@ -571,8 +571,7 @@ func main() {
   （本地 `poke`/`peek`）。
 - `ic10c stats` 会显示 `data slots a..b`，以及 `stack user`/`stack comp`（用户区与
   编译器区用量）；用户绝对地址越界或 `push` 超深会编译报错。
-- 序言里的一次性常量设备写（`Mode`/`On`/常量 `Setting`）会自动外提到 loader
-  （无开关），让 runtime 更短。
+- 序言里的一次性常量设备写（`Mode`/`On`/常量 `Setting`）会在 runtime 超 128 行或程序本来就需要 loader（有 `data` 表）时自动外提到 loader；`--extract-setup` 可强制外提（并把循环内每轮重复的常量设备写也提升，会改变写入次数，需先运行一次 loader）。
 - **栈私有 / 共享标记**：用户区的“删/并写入”类优化（常量用户槽提升为寄存器、
   消除成对 `push/pop`、放宽死存储消除）默认只在**单芯片**启用（用户栈私有）；
   多芯片默认保守（用户栈可能与其它程序共享）。可在文件里写 pragma 覆盖：
@@ -688,7 +687,7 @@ func main() {
     for {
         yield()
         if d2.slot[0].Mature {
-            d2.slot[0].Harvest = 1
+            d2.Harvest = 1
         }
         d0.Setting = d2.slot[0].Quantity
     }
@@ -715,9 +714,12 @@ func main() {
 ```bash
 ./ic10c stats blink.icg
 # lines        4 / 128
-# bytes       28 / 4096
-# max line     9 / 90
+# bytes       39 / 4096
+# max line    15 / 90
 # registers    1 / 16
+# peak live    1 / 16
+# stack user   0 / 128 (fixed)
+# stack comp   0 (unused)
 ```
 
 ### 9.2 内置 VM `run`
@@ -831,8 +833,8 @@ for {
 
 | 现象 | 原因 / 解决 |
 |------|------|
-| `missing main function` | 必须有 `func main()` |
-| `recursion is not supported` | 把递归改成循环 |
+| `no main function found` | 必须有 `func main()` |
+| `function "f" is recursive; IC10 does not support recursion` | 把递归改成循环 |
 | `unknown logic type "xxx"` | 逻辑类型拼写错误；可临时用 `IC10C_NO_CHECK=1` 关闭校验 |
 | `loop without yield()` 警告 | `for {}` 里没调用 `yield()`/`sleep()`；在主循环里加 `yield()` 让芯片每 tick 暂停一次 |
 | 编译报超出 128 行 | 用 `stats` 看占比，拆小逻辑、用 `batch`、减少重复 |
@@ -844,6 +846,12 @@ for {
 - `IC10C_LANG=en|zh`：切换帮助语言。
 - `IC10C_NO_CHECK=1`：关闭逻辑类型校验（调试用）。
 - `IC10C_NO_OPT=1`：关闭优化器（对比排查用）。
+- `IC10C_NO_OUTLINE=1`：关闭函数外提（只内联）。
+- `IC10C_USER_STACK=N` / `IC10C_DYNAMIC_STACK=1`：用户栈大小 / 动态边界。
+- `IC10C_EXTRACT_SETUP=1`：等价 `--extract-setup`。
+- `IC10C_REDUNDANT_DEVICE_WRITES=1` / `IC10C_MERGE_RENAMED_TAILS=1`：打开对应优化（均有语义风险，默认关）。
+- `IC10_BENCH_ADDR=HOST:PORT`：测试台默认地址。
+- `IC10C_DUMP_PASSES` / `IC10C_SKIP_PASS`：调试优化 pass。
 
 ---
 

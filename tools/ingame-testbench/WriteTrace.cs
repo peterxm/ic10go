@@ -6,6 +6,16 @@
 // harness compare the original and a recompiled program's write sequence even
 // for write-only logic types (Setting/Color/Mode) that cannot be read back.
 //
+// Verified in game (0.2.6437, mod 0.5.14): chip script writes (e.g. `s d4 Setting 43`)
+// ARE observed here, alongside writes made by the game itself.
+//
+// A concrete implementation often overrides SetLogicValue and calls its base
+// implementation. Patching every declaring type in the interface map therefore
+// hits both the override and the base method for one logical write, which used
+// to record every script write twice. We keep a per-thread nesting depth in the
+// prefix and decrement it in a finalizer (which runs even when the game method
+// throws, unlike a postfix), recording only the outermost call.
+//
 // This is the mod's only Harmony use.
 using System;
 using System.Collections.Generic;
@@ -58,8 +68,44 @@ namespace Ic10Go.Testbench
             }
         }
 
-        private static void LogicPrefix(object __instance, object __0, double __1) => Record(__instance, __0?.ToString(), -1, __1);
-        private static void SlotPrefix(object __instance, object __0, int __1, double __2) => Record(__instance, __0?.ToString(), __1, __2);
+        // Depth of nested SetLogicValue calls on this thread. An override that
+        // calls base.SetLogicValue is patched twice (once on each method); only
+        // the outermost call is recorded so one write produces one entry.
+        [ThreadStatic] private static int _depth;
+
+        private static void LogicPrefix(object __instance, object __0, double __1)
+        {
+            _depth++;
+            if (_depth == 1) Record(__instance, __0?.ToString(), -1, __1);
+        }
+
+        private static void SlotPrefix(object __instance, object __0, int __1, double __2)
+        {
+            _depth++;
+            if (_depth == 1) Record(__instance, __0?.ToString(), __1, __2);
+        }
+
+        private static void TraceFinalizer(Exception __exception)
+        {
+            if (_depth > 0) _depth--;
+        }
+
+        /// <summary>
+        /// Resolves a reflected interface-map target to the method as declared on
+        /// its own type. Patching the reflected method (a subclass view of an
+        /// inherited base method) makes HarmonyX warn for every subclass and can
+        /// patch the same base method repeatedly.
+        /// </summary>
+        private static MethodInfo DeclaredMethod(MethodInfo m)
+        {
+            if (m == null || m.ReflectedType == m.DeclaringType) return m;
+            var flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            var candidates = m.DeclaringType.GetMethods(flags);
+            int token = m.MetadataToken;
+            foreach (var candidate in candidates)
+                if (candidate.MetadataToken == token) return candidate;
+            return m;
+        }
 
         /// <summary>Patch every ILogicable.SetLogicValue implementation.</summary>
         public static string Install()
@@ -68,6 +114,7 @@ namespace Ic10Go.Testbench
             var asm = typeof(ProgrammableChip).Assembly;
             var logicPrefix = new HarmonyMethod(typeof(WriteTrace).GetMethod(nameof(LogicPrefix), BindingFlags.Static | BindingFlags.NonPublic));
             var slotPrefix = new HarmonyMethod(typeof(WriteTrace).GetMethod(nameof(SlotPrefix), BindingFlags.Static | BindingFlags.NonPublic));
+            var finalizer = new HarmonyMethod(typeof(WriteTrace).GetMethod(nameof(TraceFinalizer), BindingFlags.Static | BindingFlags.NonPublic));
             var done = new HashSet<MethodBase>();
             int nLogic = 0, nSlot = 0, nTypes = 0;
             foreach (var t in asm.GetTypes())
@@ -81,19 +128,19 @@ namespace Ic10Go.Testbench
                 {
                     var im = map.InterfaceMethods[i];
                     if (im.Name != "SetLogicValue") continue;
-                    var tm = map.TargetMethods[i];
+                    var tm = DeclaredMethod(map.TargetMethods[i]);
                     if (tm == null || !done.Add(tm)) continue;
                     try
                     {
                         var ps = im.GetParameters();
                         if (ps.Length == 2)
                         {
-                            harmony.Patch(tm, prefix: logicPrefix);
+                            harmony.Patch(tm, prefix: logicPrefix, finalizer: finalizer);
                             nLogic++;
                         }
                         else if (ps.Length == 3)
                         {
-                            harmony.Patch(tm, prefix: slotPrefix);
+                            harmony.Patch(tm, prefix: slotPrefix, finalizer: finalizer);
                             nSlot++;
                         }
                     }

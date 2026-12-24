@@ -1045,3 +1045,47 @@ func TestSelectMinMaxKeepsNaNOperands(t *testing.T) {
 		t.Errorf("instr = %T, want the select kept", fn.Blocks[0].Instrs[3])
 	}
 }
+
+// A promoted slot read before any write must get an explicit zero definition on
+// entry instead of relying on registers starting at zero (registers persist).
+func TestPromoteUserStackReadBeforeWriteInitializes(t *testing.T) {
+	b := ir.NewBuilder("f")
+	x := b.NewReg("x")
+	b.Emit(&ir.Builtin{Name: "get", Dst: x, Args: []ir.Value{&ir.Device{Name: "db"}, &ir.Const{V: 0}}})
+	b.Emit(&ir.Builtin{Name: "put", Args: []ir.Value{&ir.Device{Name: "db"}, &ir.Const{V: 0}, &ir.Const{V: 5}}})
+	b.Emit(&ir.Store{Dev: "d0", Logic: "Setting", Src: x})
+	b.SetTerm(&ir.Ret{})
+	fn := b.Fn()
+	fn.PrivateStack = true
+	fn.UserLimit = 128
+	origEntry := fn.Entry
+	if !promoteUserStack(fn) {
+		t.Fatal("promoteUserStack made no change")
+	}
+	if len(fn.Params) != 0 {
+		t.Fatalf("params = %v, want no synthetic slotinit param", fn.Params)
+	}
+	if fn.Entry == origEntry || len(fn.Entry.Instrs) != 1 {
+		t.Fatalf("want a fresh prologue with one zero definition, got entry=%v instrs=%v", fn.Entry == origEntry, fn.Entry.Instrs)
+	}
+	as, ok := fn.Entry.Instrs[0].(*ir.Assign)
+	if !ok {
+		t.Fatalf("prologue instr = %T, want *ir.Assign", fn.Entry.Instrs[0])
+	}
+	if c, ok := as.Src.(*ir.Const); !ok || c.V != 0 {
+		t.Fatalf("prologue init = %v, want 0", as.Src)
+	}
+	if j, ok := fn.Entry.Term.(*ir.Jmp); !ok || j.Target != origEntry {
+		t.Fatalf("prologue term = %v, want jump to original entry", fn.Entry.Term)
+	}
+	for _, blk := range fn.Blocks {
+		for _, ins := range blk.Instrs {
+			if bi, ok := ins.(*ir.Builtin); ok && (bi.Name == "get" || bi.Name == "put") {
+				t.Fatalf("stack access survived: %v", bi.Name)
+			}
+		}
+	}
+	if err := ir.Verify(fn); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+}

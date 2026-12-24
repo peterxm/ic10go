@@ -1,6 +1,7 @@
 package ic10_test
 
 import (
+	"strings"
 	"testing"
 
 	"ic10go/internal/vm"
@@ -66,5 +67,45 @@ func TestMultiChipBusInline(t *testing.T) {
 	}
 	if got := w.Get("d0", "Setting"); got != 123 {
 		t.Errorf("consumer d0.Setting = %v, want 123 (inline access point)", got)
+	}
+}
+
+// `use` takes a single connection, and both use and inline bus access points
+// must reject connection indices outside 0..7.
+func TestBusConnectionGrammarAndRange(t *testing.T) {
+	cases := []struct {
+		name, src, want string
+	}{
+		{
+			"multi use",
+			"bus B {\n    x num\n}\nchip c {\n    use B on db:0, db:1\n    func main() { for { yield() } }\n}\n",
+			"exactly one connection",
+		},
+		{
+			"use conn high",
+			"bus B {\n    x num\n}\nchip c {\n    use B on db:8\n    func main() { for { yield(); B.x = 1 } }\n}\n",
+			"out of range",
+		},
+		{
+			"inline conn high",
+			"bus B {\n    x num\n}\nchip c {\n    func main() { for { yield(); B.x[d5][8] = 1 } }\n}\n",
+			"out of range",
+		},
+	}
+	for _, tc := range cases {
+		_, diags, _ := ic10.Compile("t.icg", []byte(tc.src))
+		found := false
+		for _, d := range diags.Diags {
+			if strings.Contains(d.Msg, tc.want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected diagnostic containing %q, got %v", tc.name, tc.want, diags.Diags)
+		}
+	}
+	valid := "bus B {\n    x num\n}\nchip c {\n    use B on db:7\n    func main() { for { yield(); B.x = 1; B.x[d2][0] = 2 } }\n}\n"
+	if _, diags, err := ic10.Compile("t.icg", []byte(valid)); err != nil || diags.HasErrors() {
+		t.Errorf("boundary connection 7 should compile: %v %v", err, diags.Diags)
 	}
 }

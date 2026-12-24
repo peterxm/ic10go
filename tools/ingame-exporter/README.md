@@ -118,20 +118,23 @@ Two details that cost a run to learn:
 
 ```json
 {
-  "formatVersion": 1,
-  "gameVersion": "0.2.6428.27798",
-  "deviceCount": 2,
+  "formatVersion": 2,
+  "gameVersion": "0.2.6437.27829",
+  "deviceCount": 1,
   "devices": [
     {
       "prefabName": "StructureVolumePump",
       "prefabHash": -321403609,
       "displayName": "Volume Pump",
       "slotCount": 0,
+      "slotWriteable": false,
       "properties": [
         {"name": "On", "logicType": 28, "read": true, "write": true},
         {"name": "Pressure", "logicType": 5, "read": true, "write": false}
       ],
-      "slotProperties": []
+      "slotProperties": [],
+      "slots": [],
+      "memory": null
     }
   ]
 }
@@ -145,13 +148,15 @@ go run ./tools/import-devices            # finds the files under My Games
 ```
 
 This merges the prefab names into `internal/builtin/prefabs.go` (so the
-non-localized names are kept) and writes `internal/builtin/devicecatalog_gen.go`,
-which the editor uses to offer a prefab's own properties after `all(Prefab).`.
+non-localized names are kept), writes `internal/builtin/devicecatalog.json`
+(embedded by the package), and generates the small loader
+`internal/builtin/devicecatalog_gen.go`; the editor uses the catalog to offer a
+prefab's own properties after `all(Prefab).`.
 
 Prefabs and devices that an enabled mod adds are dropped: `internal/builtin/modprefabs.go`
-lists the 395 prefabs and 115 devices that the 2026-10-18 export carried from six
-workshop mods, and the importer filters them out of both the export and the table
-it merges into. Re-derive the list (and its count test) when the mod set changes.
+lists the prefabs and devices that a modded export carried, and the importer filters
+them out of both the export and the table it merges into. Re-derive the list (and its
+count test) when the mod set changes.
 
 The same export can feed the editor without touching the tables: point
 `icg.modPacks` (or `ic10c decompile --mods`) at this directory. The names the

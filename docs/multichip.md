@@ -110,8 +110,8 @@ chip display {
 File    = { TopDecl }
 TopDecl = ConstDecl | DataDecl | FuncDecl | BusDecl | ChipDecl
 BusDecl = "bus" Ident "{" { Slot } "}"
-UseDecl = "use" Ident "on" ConnLit { "," ConnLit }
-ConnLit = Ident ":" Int              // db:0, d0:1 (device port or alias)
+UseDecl = "use" Ident "on" ConnLit  // each chip has one default access point per bus
+ConnLit = Ident ":" Int              // db:0, d0:1 (device port or alias; connection 0..7)
 Slot    = Ident Type                 // num / bool / str
 ChipDecl= "chip" Ident "{" { ConstDecl | DataDecl | FuncDecl | UseDecl } "}"
 ```
@@ -289,8 +289,9 @@ type World struct {
 ### 7.2 接线来源
 
 - 测试：显式传 `wire`（如 `chip0.db:0 ↔ chip1.db:0`）。
-- `ic10c run`：默认把所有芯片的 `db:0` 接成同一条网络（够跑通 bus），可用
-  `--wire` 覆盖。
+- `ic10c run`：默认把所有芯片的 `db:0` 接成同一条网络（够跑通 bus）；可用可重复的
+  `--wire dev:conn,dev:conn` 分组显式并网（如 `--wire db:0,d0:0`）。一旦传了 `--wire`，
+  未被分组的 `dev:conn` 访问点按芯片隔离，不再默认共享 `db:0`；`bus` 的自动接线仍然保留。
 
 ---
 
@@ -356,7 +357,7 @@ type World struct {
 2. ✅ bus 连接 `on db:0` 的语义：`db` = 各芯片自己的 host；接线约束写进文档。
 3. ✅ 无写者的槽位 → **报错**。
 4. ✅ 多芯片 `stats` = **各芯片分别 ≤128**。
-5. ✅ `ic10c run` 默认把所有芯片 `db:0` 接同一网络（`--wire` 可覆盖）。
+5. ✅ `ic10c run` 默认把所有芯片 `db:0` 接同一网络；可重复的 `--wire dev:conn,dev:conn` 分组显式并网并取代默认接线（未分组访问点按芯片隔离，bus 自动接线保留）。
 6. ✅ `bus` 连接**显式指定**（`on db:0`）。
 7. ✅ chip 内声明**允许遮蔽**顶层同名。
 8. ✅ 顶层 `data` 表被多芯片用到时，**各自一份 loader**。

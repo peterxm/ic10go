@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"ic10go/internal/builtin"
 	"ic10go/internal/ic10asm"
@@ -1308,8 +1309,8 @@ func ValidateWith(code string, limits Limits) error {
 		return fmt.Errorf("script has %d lines, exceeding the %d line limit (see `ic10c stats`; split the logic, use batch IO, or `ic10c minify` for existing IC10)", len(lines), limits.Lines)
 	}
 	for i, ln := range lines {
-		if len(ln) > limits.LineLen {
-			return fmt.Errorf("line %d is %d characters, exceeding the %d character limit", i, len(ln), limits.LineLen)
+		if n := utf8.RuneCountInString(ln); n > limits.LineLen {
+			return fmt.Errorf("line %d is %d characters, exceeding the %d character limit", i, n, limits.LineLen)
 		}
 	}
 	return nil

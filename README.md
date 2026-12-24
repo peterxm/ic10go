@@ -19,7 +19,7 @@
 - **寄存器复用**：活跃性分析 + 图着色（Chaitin-Briggs）+ 拷贝合并；寄存器不足时自动溢出到宿主栈（`get/put db`，每次加载 1 行；`--spill stack` 回退为 `peek/poke`）。
 - **面向 128 行 / 4 KiB 约束**：不生成 `alias` / `define` / 注释 / 空行 / 标签，跳转默认用绝对行号（`--rel-jump` 在相对形式更短时才改用 `jr`/`br*`）。
 - **现代语法**：`:=`、`if/for/switch`、`for range`（含遍历 `data` 表）、`case lo..hi` 区间、`if/switch` 初始化语句、带标签的 `break/continue`、函数（编译期内联 / 外提 / 尾调用，按体积决策；设备参数可外提为运行期端口 `drN`）、设备属性 `d0.On`、槽位 `d0.slot[i].X`、设备栈 `d0.stack[i]`、批量 IO、通道、`sorter.*` / `printer.*` 栈指令构建器、`raw("...")` 逃生口。
-- **持久栈数据段**：`data` 表把大块常量 / 查表放进芯片持久栈，`switch ... table` 自动表化，突破 128 行预算。编译器还会把序言里的一次性设备写入（`Mode` / `On` / 常量 `Setting`，操作数全为常量）自动外提到一次性 loader：**超 128 行时**用来塞进预算，**程序本来就需要 loader（有 `data` 表）时**顺带复用、让 runtime 更小；也可用 **`--extract-setup`** 在 128 行以内主动外提（runtime 更短，但需先运行一次 loader）。loader 超 128 行会自动拆成多块（按序运行）。
+- **持久栈数据段**：`data` 表把大块常量 / 查表放进芯片持久栈，`switch ... table` 自动表化，突破 128 行预算。编译器还会把序言里的一次性设备写入（`Mode` / `On` / 常量 `Setting`，操作数全为常量）自动外提到一次性 loader：**超 128 行时**用来塞进预算，**程序本来就需要 loader（有 `data` 表）时**顺带复用、让 runtime 更小；也可用 **`--extract-setup`** 在 128 行以内主动外提（含把循环内每轮重复的常量设备写提升到 loader，会改变写入次数，runtime 更短，但需先运行一次 loader）。loader 超 128 行会自动拆成多块（按序运行）。
 - **省行优化**：分支融合（`Cmp`+分支 → `beq`/`bne`）、常量查表内联（`T[const]` → 字面量）、精确栈失效；**单芯片默认栈私有**（`// icg: private-stack`）时还可把常量用户栈槽提升为寄存器、消除成对 `push`/`pop`。多芯片或 `// icg: shared-stack` 保持保守。这些优化只在 runtime 行数不增时才采用；优化版接近/超出 128 行或存在溢出时，编译器还会与**整体未优化**版比对取更短者。
 - **`--fast` 每 tick 速度优先**：在 128 行 / 4 KiB 预算内按「两次 yield 间最坏指令数」为编译候选评分取舍（展开、内联/外提、LICM 等一律先看 tick），状态机 switch 派发自动重排或降为二分决策树（叶子等值复核保 NaN/小数语义）；激进展开超预算时自动回落到入预算候选并告警（`fast-fallback`）。实测 12 状态机最坏 tick 16→9。见 [`docs/fast-statemachine.md`](docs/fast-statemachine.md)。
 - **可选 `--redundant-device-writes`**：删除同一段直落代码（无分支/汇合/屏障，含内联展开的连续调用）内重复的同值常量设备写（更短，但改变可观测写序列，默认关闭）。
@@ -110,7 +110,7 @@ j 1
 ic10c build  <file.icg>       # 编译为 IC10 并输出到 stdout；需要 loader 时自动写出 <file>.data.ic
                               # loader >128 行时自动拆成 <file>.data.1.ic、.2.ic…（按序运行）
                               # 多芯片：每块芯片各写 <file>.<chip>.ic（+ 各自 .data.ic）
-ic10c build --json <file.icg> # 输出机器可读的 JSON（chips[] 代码/loader/统计/诊断）
+ic10c build --json <file.icg> # 输出机器可读的 JSON（chips[] 代码/loader/统计/data；diagnostics 在顶层）
 ic10c build --chip NAME <file.icg>  # 多芯片：只输出指定芯片到 stdout
 ic10c build --split-data [--data-out FILE] [--data-access get|stack] \
             [--data-layout top|middle] [--unsafe] [--auto-table] [--jump-table] \
@@ -118,23 +118,23 @@ ic10c build --split-data [--data-out FILE] [--data-access get|stack] \
             [--max-lines N] [--max-bytes N] [--max-line N] \
             [--redundant-device-writes] [--merge-renamed-tails] [--extract-setup] <file.icg>
                               # 兼容保留；loader 现在会自动输出（默认 <file>.data.ic）
-                              # --extract-setup：把序言里的一次性常量设备写外提到 loader（需先运行一次）
+                              # --extract-setup：外提一次性常量设备写（含循环内每轮重复写；会改变写入次数，需先运行一次）
 ic10c build --data-only [--chip NAME] <file.icg>  # 只输出一次性 loader（数据段 + 外提设置）
-ic10c run    <file.icg>       # 编译并在内置 VM 中运行（自动先跑一次性 loader；多芯片锁步；--steps/--ticks/--set/--seed/--strict/--dump/--json/--trace）
+ic10c run    <file.icg>       # 编译并在内置 VM 中运行（自动先跑一次性 loader；多芯片锁步；--wire dev:conn,dev:conn 显式并网；--steps/--ticks/--set/--seed/--strict/--dump/--json/--trace）
 ic10c testbench ping|list|players|locate|hud|push|state|program|set|step|ports|pause|run|watch|saves|load|world [--addr H:P] [--chip NAME] [--as NAME] [--json]
                               # 驱动游戏内测试台 mod（tools/ingame-testbench）：上传/读寄存器/栈/设备、单步/暂停/载入存档/跑场景；
                               # players：列出玩家（按距离）；locate：按 host 坐标(--at X Y Z [--range N]，精确忽略小数 + 大致半径) / 按源码指纹(--program FILE) 找芯片；
                               # hud：游戏内 HUD（自身坐标/朝向 + 追踪目标：坐标 / --chip 芯片 / --player 玩家）；见 docs/ingame-testbench.md
 ic10c stats  [--data-layout top|middle] [--unsafe] [--auto-table] [--spill db|stack] [--dynamic-stack] [--user-stack N] [--max-lines N] [--max-bytes N] [--max-line N] [--redundant-device-writes] [--merge-renamed-tails] [--extract-setup] <file.icg>
                               # 行 / 字节 / 寄存器预算 + 峰值活跃 / 溢出槽（多芯片按芯片分组；含 loader 预算）+ 栈预算（stack user 个数/上限，默认固定 128；--dynamic-stack 动态边界，越界报错；--redundant-device-writes 删除重复设备写）
-ic10c size   <file.icg>       # 按函数拆分行预算（找最占行数的函数）
+ic10c size   <file.icg>       # 按函数/芯片拆分行预算（找最占行数的函数）
 ic10c graph  [--level source|ir] [--func NAME] [--no-lines] [-o FILE] <file.icg>
+                              # 控制流图（Mermaid；默认源码级，--level ir 为 IR 基本块）
 ic10c tick   [--limit N] [--run N] [--set dev.logic=v] [--path] [--strict] [--json] <file.icg|file.ic>
                                # 每 tick / 每个循环的最坏指令数（游戏每 tick 最多 128 条）：按 yield/sleep 分段统计
                                # 最坏路径指令数，标注 .icg 源码行与「撑爆的循环」；多芯片分块报告。
                                # --run N 用内置 VM 实测每 tick（--set 设初值）。.icg 与原生 IC10 都支持；
                                # VSCode 状态栏 + Information 诊断也显示。见 docs/tick-budget.md
-                              # 控制流图（Mermaid；默认源码级，--level ir 为 IR 基本块）
 ic10c fmt    [-w] <file>      # 格式化源码（.icg 或原生 .ic/.ic10）
 ic10c disasm <file.ic>        # 反汇编注释旧 IC10
 ic10c decompile <file.ic>     # 将 IC10 反编译为 .icg 源码（-o 输出到文件，-s 结构化）
@@ -180,7 +180,7 @@ go test ./...
 ./build.sh assert
 ```
 
-端到端断言（[`testdata/cli/run.sh`](testdata/cli/run.sh)，20 用例 / 58 条断言）**黑盒校验实际二进制**：退出码、诊断码、关键指令、行数、VM 设备值；并做**优化前后**（`IC10C_NO_OPT` / `IC10C_NO_OUTLINE`，VM 设备快照必须一致）与 **D3a 非叶子外提**（产物含 `jal`、比全内联短、语义一致）的差分。任一失败即非零退出；CI 的 `cli` job 会运行它。
+端到端断言（[`testdata/cli/run.sh`](testdata/cli/run.sh)，约 75 条断言）**黑盒校验实际二进制**：退出码、诊断码、关键指令、行数、VM 设备值；并做**优化前后**（`IC10C_NO_OPT` / `IC10C_NO_OUTLINE`，VM 设备快照必须一致）与 **D3a 非叶子外提**（产物含 `jal`、比全内联短、语义一致）的差分。任一失败即非零退出；CI 的 `cli` job 会运行它。
 
 - golden：`testdata/programs/*.icg` → `testdata/golden/*.ic`（用 `go test ./pkg/ic10 -update` 更新）
 - VM 端到端：编译后在 `internal/vm` 中执行并断言设备状态
@@ -189,7 +189,7 @@ go test ./...
 - 前端/IR：`internal/ir` 的 `Verify`/`DefUse`/`Liveness` 单测，`internal/sema` 的函数体类型检查单测（含 `str` 显示串等不误报用例）
 - 工具：`fmt` 幂等性、`stats`、`disasm`、LSP 诊断与补全
 - 内建表：`internal/builtin/gameenums_test.go` 校验 `LogicTypes` / `SlotTypes` / `EnumConstants` 与游戏枚举镜像 `GameEnums`（由 `tools/genenums` 从游戏 `Assembly-CSharp.dll` 生成）一致，漂移即失败
-- 真实脚本：`ic10code/` 下的每个 `.ic`/`.ic10` 都做**反编译→重编译→设备写入序列对比**（`TestIc10CodeRoundTrip` 与 `TestIc10CodeRoundTripStructured`，各自跑固定设备值 + 若干随机种子）与 **minify 等价性**（`TestMinifyIc10Code`）；每个 `.icg` 端口还会与其同目录的 `.ic`/`.ic10` 做**设备状态集合等价**（`TestIc10CodePorts`，同样多种子）。第三方脚本仅本地保留，缺失时自动跳过；可用 `IC10CODE_EXTRA=/path/to/repo`（冒号分隔多个路径，类似 `PATH`）追加外部脚本仓库。`ic10code/stationeers-workspace/` 是 [StormCircuit/Stationeers-Workspace](https://github.com/StormCircuit/Stationeers-Workspace) 语料的本地副本：原始 `.ic10` 被 `.gitignore` 忽略，仅提交手工改写的 `.icg` 端口；`ic10code/github/` 是另行从社区仓库挑选的脚本副本（drclaw1188、EkimdaBrave、scriptslol、Trante02、Anexgohan），同样只提交 `.icg` 端口。`knownUnsupported`（`pkg/ic10/corpus_test.go`）列出已知的无效源码 / 超预算脚本并注明原因。
+- 真实脚本：`ic10code/` 下的每个 `.ic`/`.ic10` 都做**反编译→重编译→设备写入序列对比**（`TestIc10CodeRoundTrip` 与 `TestIc10CodeRoundTripStructured`，各自跑固定设备值 + 若干随机种子）与 **minify 等价性**（`TestMinifyIc10Code`）；每个 `.icg` 端口还会与其同目录的 `.ic`/`.ic10` 做**设备状态集合等价**（`TestIc10CodePorts`，同样多种子）。第三方脚本仅本地保留（整个 `ic10code/stationeers-workspace/` 与 `ic10code/github/` 均被 `.gitignore` 忽略），缺失时自动跳过；可用 `IC10CODE_EXTRA=/path/to/repo`（冒号分隔多个路径，类似 `PATH`）追加外部脚本仓库。`ic10code/stationeers-workspace/` 来自 [StormCircuit/Stationeers-Workspace](https://github.com/StormCircuit/Stationeers-Workspace)，`ic10code/github/` 来自另行挑选的社区仓库（drclaw1188、EkimdaBrave、scriptslol、Trante02、Anexgohan）。`knownUnsupported`（`pkg/ic10/corpus_test.go`）列出已知的无效源码 / 超预算脚本并注明原因。
 - 数据段：`data` 表端到端（loader→runtime、版本哨兵、`--data-access stack`、`--data-layout middle`、`--auto-table`），见 `pkg/ic10/data_test.go` 与 `experiments/data-segment/`
 
 ## 文档

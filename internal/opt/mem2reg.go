@@ -1,13 +1,18 @@
 package opt
 
-import "ic10go/internal/ir"
+import (
+	"sort"
+
+	"ic10go/internal/ir"
+)
 
 // promoteUserStack promotes constant user-stack slots to virtual registers
 // (mem2reg), removing their get/put/poke instructions. It is only sound when
 // fn.PrivateStack is set: the slots are then private to this program, and IC10
 // registers persist across ticks exactly like the stack, so a slot's value can
-// live in a register instead. No initial load is emitted: a register read before
-// it is written starts at 0, matching the stack slot's initial value.
+// live in a register instead. A slot read before any write gets an explicit
+// zero definition in a one-time entry prologue, because registers persist and
+// must not inherit stale values from a previous program/tick.
 //
 // Merge points use a dedicated register written by a copy at the end of each
 // predecessor. Only slots that are written somewhere are promoted, so a
@@ -22,11 +27,22 @@ func promoteUserStack(fn *ir.Function) bool {
 	if !ok || len(slots) == 0 {
 		return false
 	}
-	changed := false
+	// Promote in slot order for deterministic register/block numbering.
+	slotList := make([]int, 0, len(slots))
 	for slot := range slots {
-		if promoteSlot(fn, slot, tracked) {
+		slotList = append(slotList, slot)
+	}
+	sort.Ints(slotList)
+	changed := false
+	var prologue *ir.Block
+	for _, slot := range slotList {
+		if promoteSlot(fn, slot, tracked, &prologue) {
 			changed = true
 		}
+	}
+	if prologue != nil {
+		fn.Entry = prologue
+		fn.BuildCFG()
 	}
 	return changed
 }
@@ -250,7 +266,8 @@ func slotAccess(ins ir.Instr, slot int) (use bool, def bool, dst *ir.Reg, val ir
 	return false, false, nil, nil
 }
 
-func promoteSlot(fn *ir.Function, slot int, tracked map[ir.Instr]int) bool {
+func promoteSlot(fn *ir.Function, slot int, tracked map[ir.Instr]int, prologue **ir.Block) bool {
+	entry := fn.Entry
 	// Must analysis: is the slot defined on every path to a block's entry?
 	definedIn := map[*ir.Block]bool{}
 	definedOut := map[*ir.Block]bool{}
@@ -258,7 +275,7 @@ func promoteSlot(fn *ir.Function, slot int, tracked map[ir.Instr]int) bool {
 		changed = false
 		for _, b := range fn.Blocks {
 			in := false
-			if b != fn.Entry && len(b.Preds) > 0 {
+			if b != entry && len(b.Preds) > 0 {
 				in = true
 				for _, p := range b.Preds {
 					if !definedOut[p] {
@@ -278,7 +295,7 @@ func promoteSlot(fn *ir.Function, slot int, tracked map[ir.Instr]int) bool {
 	// A pop/peek reads the stack at sp-1 directly. If it can read `slot` after a
 	// promoted write to it, the value in memory is stale (the write lives in a
 	// register), so the slot must stay in memory. A pop before any write reads
-	// the initial value, which matches the register's initial 0, so it is fine.
+	// the initial value (the stack starts zero), so it is fine.
 	// Use may-definedness here: a write on only one predecessor path is still
 	// enough to make the memory copy stale on that path.
 	maybeIn := map[*ir.Block]bool{}
@@ -312,8 +329,8 @@ func promoteSlot(fn *ir.Function, slot int, tracked map[ir.Instr]int) bool {
 		}
 	}
 
-	// Read-before-def on some path means the value may come from a previous
-	// tick; the entry uses a register that starts at 0 (registers persist).
+	// Read-before-def on some path means the value must start at 0 like the
+	// stack slot; emit an explicit zero definition in an entry prologue.
 	needsInit := false
 	for _, b := range fn.Blocks {
 		def := definedIn[b]
@@ -352,15 +369,25 @@ func promoteSlot(fn *ir.Function, slot int, tracked map[ir.Instr]int) bool {
 	regOut := map[*ir.Block]*ir.Reg{}
 	merge := map[*ir.Block]*ir.Reg{}
 	if needsInit {
-		regIn[fn.Entry] = fn.NewReg("slotinit")
-		fn.Params = append(fn.Params, regIn[fn.Entry])
+		// A promoted slot read before any write must not inherit stale register
+		// contents (registers persist across ticks/programs). Define it to 0 in
+		// a fresh prologue block executed once on program entry, so a loop back
+		// to the original entry does not re-zero it.
+		initReg := fn.NewReg("slotinit")
+		if *prologue == nil {
+			nb := fn.NewBlock()
+			nb.Term = &ir.Jmp{Target: entry}
+			*prologue = nb
+		}
+		(*prologue).Instrs = append((*prologue).Instrs, &ir.Assign{Dst: initReg, Src: &ir.Const{V: 0}})
+		regIn[entry] = initReg
 	}
 	for changed := true; changed; {
 		changed = false
 		for _, b := range fn.Blocks {
 			var in *ir.Reg
 			switch {
-			case b == fn.Entry:
+			case b == entry:
 				in = regIn[b]
 			case len(b.Preds) == 0:
 				in = nil

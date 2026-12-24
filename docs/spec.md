@@ -52,7 +52,7 @@ ident = letter { letter | digit | "_" }
 
 ```
 const  data  var   func  if    else  for    break  continue
-return switch case  default  range
+return switch case  default  range  label  goto   call   ret
 chip   bus   use   import
 true   false nan   pinf  ninf
 ```
@@ -78,6 +78,7 @@ true   false nan   pinf  ninf
 | 压力（帕） | `101325Pa` | 编译期转为千帕 `101.325` |
 | 压力（千帕） | `101.3kPa` | 游戏默认单位 |
 | 压力（兆帕） | `20.1MPa` | 编译期转为千帕 `20100` |
+| 压力（吉帕） | `0.02GPa` | 编译期转为千帕 `20000` |
 | 压力（巴） | `1bar` | 编译期转为千帕 `100` |
 | 压力（psi） | `14.7psi` | 编译期转为千帕 `101.35…` |
 | 功率（瓦） | `1500W` | 游戏默认单位 |
@@ -92,7 +93,7 @@ true   false nan   pinf  ninf
 > IC10 原生 `$` / `%` 前缀在 `.icg` 中统一写为 `0x` / `0b`。
 > 单位后缀只用于十进制字面量，编译期换算为游戏基准单位：
 > - **温度** → 开尔文：`c → +273.15`，`f → (x-32)×5/9+273.15`，`k`（大小写均可）不变。
-> - **压力** → 千帕：`Pa → ×0.001`，`kPa` 不变，`MPa → ×1000`，`bar → ×100`，`psi → ×6.894757…`。
+> - **压力** → 千帕：`Pa → ×0.001`，`kPa` 不变，`MPa → ×1000`，`GPa → ×1e6`，`bar → ×100`，`psi → ×6.894757…`。
 > - **功率** → 瓦：`W` 不变，`kW → ×1000`，`MW → ×1e6`。
 > - **时间** → 秒：`ms → ×0.001`，`s` 不变，`min → ×60`，`h → ×3600`。
 > - **比例** → 0..1：`50%` = `0.5`，`30pct` = `0.3`（`%` 同时是取模运算符，见下）。
@@ -172,7 +173,7 @@ var on = 0
 t := d1.Temperature
 ```
 
-- 顶层只允许 `const` 与 `data`（v0.1 不允许可变全局变量）。
+- 顶层只允许 `const`、`data`、`func`、`chip`/`bus`/`use` 与 `import`；不提供可变全局变量。
 - 函数内 `var` / `:=` 为局部变量，由寄存器分配器映射到物理寄存器，必要时溢出到宿主栈（`get/put db`）。
 - `var x`（不写初值）等价于 `0`。若 `x` 只在部分路径被赋值，编译器会在入口补
   `move rX 0`；全部路径都赋值时该初始化被消除。分配器保证先写后读，源码无需
@@ -874,7 +875,7 @@ put(d1, 9, printer.missingRecipeReagent(2, hash("Iron"))) // ceil<<8 | hash<<16 
 
 ---
 
-### 8.9 刻意不提供的内建
+### 8.10 刻意不提供的内建
 
 **`changed(x)` / `edge(x)`（「变化才写」）—— 不做。**
 

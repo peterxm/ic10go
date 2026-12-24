@@ -443,24 +443,36 @@ func cmdBuild(args []string) int {
 			fmt.Fprintln(os.Stderr, "ic10c: --data-only needs --chip NAME for a multi-chip program")
 			return 2
 		}
-		loader := ""
+		var loaders []string
+		chipPart := ""
+		foundChip := false
 		for _, ch := range compiled.Chips {
 			if chipName == "" || ch.Name == chipName {
-				loader = ch.Loader
+				loaders = ch.Loaders
+				if ch.Name != "" {
+					chipPart = "." + ch.Name
+				}
+				foundChip = true
 				break
 			}
 		}
-		if loader == "" {
+		if chipName != "" && !foundChip {
+			fmt.Fprintf(os.Stderr, "ic10c: no chip named %q\n", chipName)
+			return 1
+		}
+		if len(loaders) == 0 {
 			fmt.Fprintln(os.Stderr, "ic10c: source has no one-time loader")
 			return 1
 		}
-		fmt.Print(loader)
-		maxLines := ic10.LimitsFor(opts).Lines
-		if n := strings.Count(loader, "\n"); n > maxLines {
-			fmt.Fprintf(os.Stderr, "ic10c: loader is %d lines; split it into %d chunks (each <= %d lines) and run them in order\n",
-				n, (n+maxLines-1)/maxLines, maxLines)
+		if len(loaders) == 1 && dataOut == "" {
+			fmt.Print(loaders[0])
+			return 0
 		}
-		return 0
+		out := dataOut
+		if out == "" {
+			out = strings.TrimSuffix(files[0], ".icg") + chipPart + ".data.ic"
+		}
+		return writeLoaders(out, loaders)
 	}
 
 	compiled, diags, err := ic10.CompileResult(files[0], data, opts)
@@ -593,8 +605,19 @@ func cmdRun(args []string) int {
 	raw := false
 	var sets []string
 	var devices []string
+	var wireGroups [][]string
 	var file string
 	for i := 0; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "--wire=") {
+			raw := strings.TrimPrefix(args[i], "--wire=")
+			group, err := parseWireGroup(raw)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ic10c: bad --wire %q: %v\n", raw, err)
+				return 2
+			}
+			wireGroups = append(wireGroups, group)
+			continue
+		}
 		switch args[i] {
 		case "--steps":
 			if i+1 < len(args) {
@@ -622,6 +645,18 @@ func cmdRun(args []string) int {
 				devices = append(devices, args[i+1])
 				i++
 			}
+		case "--wire":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "ic10c: --wire needs a comma-separated group like db:0,d0:0")
+				return 2
+			}
+			group, err := parseWireGroup(args[i+1])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ic10c: bad --wire %q: %v\n", args[i+1], err)
+				return 2
+			}
+			wireGroups = append(wireGroups, group)
+			i++
 		case "--stable-ins":
 			stableIns = true
 		case "--extract-setup":
@@ -746,28 +781,11 @@ func cmdRun(args []string) int {
 	}
 
 	// Multi-chip: run every chip lockstep in a shared world (chips referencing
-	// the same device/connection share its network channels).
+	// the same device/connection share its network channels). Explicit --wire
+	// groups replace the default all-chips db:0 wiring.
 	w := vm.NewWorld()
-	for _, s := range sets {
-		name, logic, slot, hasSlot, value, ok := parseSet(s)
-		if !ok {
-			fmt.Fprintf(os.Stderr, "ic10c: bad --set %q (want name.logic=value or name.slot[i].logic=value)\n", s)
-			return 2
-		}
-		if hasSlot {
-			w.SetSlot(name, slot, logic, value)
-		} else {
-			w.Set(name, logic, value)
-		}
-	}
-	for _, s := range devices {
-		name, hash, nameHash, ok := parseDevice(s)
-		if !ok {
-			fmt.Fprintf(os.Stderr, "ic10c: bad --device %q (want name=hash[,namehash])\n", s)
-			return 2
-		}
-		d := w.Device(name)
-		d.Hash, d.NameHash = hash, nameHash
+	if len(wireGroups) > 0 {
+		w.IsolateUnwiredAccessPoints()
 	}
 	for _, ch := range chips {
 		m := w.AddChip()
@@ -792,6 +810,29 @@ func cmdRun(args []string) int {
 			m.Trace = os.Stdout
 		}
 	}
+	// Match the single-chip order: loaders ran first, then --set/--device
+	// initializers override whatever the loaders wrote.
+	for _, s := range sets {
+		name, logic, slot, hasSlot, value, ok := parseSet(s)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "ic10c: bad --set %q (want name.logic=value or name.slot[i].logic=value)\n", s)
+			return 2
+		}
+		if hasSlot {
+			w.SetSlot(name, slot, logic, value)
+		} else {
+			w.Set(name, logic, value)
+		}
+	}
+	for _, s := range devices {
+		name, hash, nameHash, ok := parseDevice(s)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "ic10c: bad --device %q (want name=hash[,namehash])\n", s)
+			return 2
+		}
+		d := w.Device(name)
+		d.Hash, d.NameHash = hash, nameHash
+	}
 	// Wire each bus slot's access points across the chips that use it, so the
 	// run matches the declared buses (a connection shared by several slots is
 	// merged into one network).
@@ -803,6 +844,14 @@ func cmdRun(args []string) int {
 	}
 	for _, conns := range busAccess {
 		w.Wire(conns...)
+	}
+	if len(wireGroups) == 0 {
+		// Default: every chip's db:0 access point shares one network.
+		w.Wire("db:0")
+	} else {
+		for _, group := range wireGroups {
+			w.Wire(group...)
+		}
 	}
 	if err := runWorld(w, steps, ticks); err != nil {
 		fmt.Fprintln(os.Stderr, "ic10c:", err)
@@ -820,6 +869,41 @@ func cmdRun(args []string) int {
 func applyRunOpts(m *vm.Machine, seed int64, strict bool) {
 	m.SetSeed(seed)
 	m.Strict = strict
+}
+
+// parseWireGroup parses one --wire group: comma-separated access points such
+// as "db:0,d0:0". Each access point is "device:conn" with conn in 0..7. A group
+// must contain at least two distinct access points.
+func parseWireGroup(raw string) ([]string, error) {
+	parts := strings.Split(raw, ",")
+	if len(parts) < 2 {
+		return nil, fmt.Errorf("need at least two comma-separated access points, e.g. db:0,d0:0")
+	}
+	out := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return nil, fmt.Errorf("empty access point")
+		}
+		dev, connStr, ok := strings.Cut(p, ":")
+		if !ok || dev == "" || connStr == "" || strings.Contains(connStr, ":") {
+			return nil, fmt.Errorf("access point %q must be dev:conn", p)
+		}
+		conn, err := strconv.Atoi(connStr)
+		if err != nil || conn < 0 || conn > 7 {
+			return nil, fmt.Errorf("access point %q has bad connection (want 0..7)", p)
+		}
+		norm := dev + ":" + strconv.Itoa(conn)
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	if len(out) < 2 {
+		return nil, fmt.Errorf("need at least two distinct access points")
+	}
+	return out, nil
 }
 
 // runMachines advances each chip by `ticks` ticks when ticks > 0, else by
@@ -1652,13 +1736,25 @@ func cmdSize(args []string) int {
 		fmt.Fprintln(os.Stderr, "ic10c:", err)
 		return 1
 	}
-	fmt.Printf("lines  %3d / %d\n", rep.Total, rep.Limit)
+	if len(rep.Chips) > 0 {
+		for _, ch := range rep.Chips {
+			fmt.Printf("chip %s\n", ch.Name)
+			printSizeBreakdown(ch.Total, ch.Limit, ch.ByFunc, ch.Outlined)
+		}
+		return 0
+	}
+	printSizeBreakdown(rep.Total, rep.Limit, rep.ByFunc, rep.Outlined)
+	return 0
+}
+
+func printSizeBreakdown(total, limit int, byFunc map[string]int, outlined []string) {
+	fmt.Printf("lines  %3d / %d\n", total, limit)
 	type entry struct {
 		name  string
 		lines int
 	}
 	var entries []entry
-	for name, n := range rep.ByFunc {
+	for name, n := range byFunc {
 		if name == "" {
 			name = "(main)"
 		}
@@ -1673,10 +1769,9 @@ func cmdSize(args []string) int {
 	for _, e := range entries {
 		fmt.Printf("  %-16s %3d\n", e.name, e.lines)
 	}
-	if len(rep.Outlined) > 0 {
-		fmt.Printf("outlined: %s\n", strings.Join(rep.Outlined, ", "))
+	if len(outlined) > 0 {
+		fmt.Printf("outlined: %s\n", strings.Join(outlined, ", "))
 	}
-	return 0
 }
 
 func cmdFmt(args []string) int {

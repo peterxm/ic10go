@@ -8,7 +8,7 @@ ic10c build --json <file.icg>
 ```
 
 - stdout 是**单个 JSON 文档**（紧凑格式，一行）。
-- stdout 在任何情况下都是合法 JSON，包括文件读不到、源码报错、超出 IC10 限额。
+- 编译/IO 路径下 stdout 是合法 JSON；参数解析失败（如 `--max-lines abc`）目前仍可能只向 stderr 报错并以 2 退出。
 - 退出码：`0` = 编译成功；`1` = 源码有 error 或超出限额；`2` = 调用 / IO 错误。
   桥接程序应以 `ok` 与 `diagnostics` 为准，不要依赖退出码语义。
 
@@ -38,6 +38,9 @@ ic10c build --json <file.icg>
   },
   "stats":  { "lines": 53, "bytes": 1004, "maxLine": 35, "regs": 10 },
   "limits": { "lines": 128, "bytes": 4096, "maxLine": 90, "regs": 16 },
+  "chips": [
+    { "name": "", "code": "yield\nmove r2 0\n...", "lines": ["yield", "move r2 0", "..."], "stats": { "lines": 53, "bytes": 1004, "maxLine": 35, "regs": 10 }, "data": { "needed": true, "setup": true, "loader": "...", "access": "get", "layout": "top" }, "lineMap": [0, 6, 6, 7, 7], "vars": [] }
+  ],
   "tick":   { "limit": 128, "cost": 131, "exceeds": true, "loops": 2, "segments": 3 },
   "diagnostics": [
     {
@@ -64,18 +67,18 @@ ic10c build --json <file.icg>
 | `lines` | 产物按行拆分。**直接写芯片请用这个**，避免尾换行 / CRLF 歧义。 |
 | `lineMap` | 1-based 产物行 → 1-based `.icg` 源码行的数组（下标 0 未用，长度 = `stats.lines`+1）；`0` = 未知。按**指令**记录（编译期展开/折叠新生成的指令可能为 0）。多芯片时顶层镜像 `chips[0]`，每个 `chips[]` 也各带 `lineMap`。供编辑器把芯片当前 `line` 回映到源码。 |
 | `vars` | 调试表：每个**源码变量在哪些行活着、在哪个物理寄存器**（`{line, name, reg, type?}`，`reg` = `0..15` 即 `r0..r15`）。IC10 寄存器**复用**，所以只在变量的活跃行（首次被赋值 → 最后一次使用）列出；溢出到栈的变量没有寄存器就不列。编辑器拿它把 `rN` 显示回变量名（「变量 Watch」）。多芯片时顶层镜像 `chips[0]`，每个 `chips[]` 也各带一份。 |
+| `chips[]` | 每块芯片的产物：`{name, code, lines, stats, loader?, loaders?, setup?, data, lineMap?, vars?}`；其中 `data` 是该芯片自己的 `DataSegment`。多芯片时以 `chips[]` 为准；顶层 `code`/`lines`/`lineMap`/`vars`/`data` 镜像 `chips[0]`（若后续芯片有 loader，请读取各自的 `chips[].data`），`diagnostics` 是全局列表。 |
 | `data.needed` | 是否需要先运行一次性 loader（数据段和/或外提的设置写入）。 |
 | `data.setup` | loader 里是否包含**外提的一次性设置写入**（`Mode`/`On`/常量 `Setting` 等，见下文）。 |
 | `data.loader` | 一次性 loader 的完整 IC10 代码；`needed=false` 时省略。 |
-| `data.loaders` | loader 拆成的**分块**（每块 ≤128 行，按序运行）；仅当 loader 超过 128 行时给出，单块时省略（用 `loader`）。 |
+| `data.loaders` | loader 拆成的**分块**（每块 ≤ 当前配置的行数上限，默认 128，按序运行）；仅当 loader 超过上限时给出，单块时省略（用 `loader`）。 |
 | `data.start` / `end` | 数据段占用的栈槽范围。 |
 | `data.sentinel` | 版本哨兵槽（= `start`）。 |
 | `data.access` | `get`（`put/get db`）或 `stack`（`poke/peek`）。 |
 | `data.layout` | `top` 或 `middle`。 |
 | `stats` | 行 / 字节 / 最长行 / 引用到的寄存器数。 |
 | `limits` | 编译器校验所用的 IC10 上限（默认 128 / 4096 / 90，寄存器恒为 16）。可用 `--max-lines` / `--max-bytes` / `--max-line` 或 `IC10C_MAX_LINES` / `IC10C_MAX_BYTES` / `IC10C_MAX_LINE` 覆盖，以跟随游戏变化；这里的值就是本次构建实际生效的值。 |
-| `tick.segments[]` | 每段还带三个提示字段：`idle`（只由 yield/回跳组成 = 空转一整 tick，连续两个 `yield` 即此形状，循环会半速）、`poll`（从不 yield 且只读设备 = 忙等；`build --tick-warn` 会报 `poll-loop`）、`writeTargets`（一遍内写到的不同设备目标数，≥4 时报告给分组守卫建议）。 |
-| `tick` | 每 tick 指令预算分析（见 [`tick-budget.md`](tick-budget.md)）：`cost` = 两个 `yield`/`sleep` 之间最坏路径的指令数（`exceeds=true` 时被预算封顶，只知超过 `limit`）；`loops` / `segments` 为识别到的循环与分段数；`ticksPerRound` = 跨 tick 循环一轮要几个 tick（1 = 一轮在一个 tick 内跑完）；`indirect`（可选，缺省 false）= 分析里遇到过**未证明界限**的计算跳转（`jr rX`），此时 `cost` 是保守上界（codegen 的跳表惯用法已能精确建模，不会置此位）。多芯片取最坏的一块。 |
+| `tick` | 每 tick 指令预算分析（见 [`tick-budget.md`](tick-budget.md)）：`cost` = 两个 `yield`/`sleep` 之间最坏路径的指令数（`exceeds=true` 时被预算封顶，只知超过 `limit`）；`loops` / `segments` 为识别到的循环与分段数；`ticksPerRound` = 跨 tick 循环一轮要几个 tick（1 = 一轮在一个 tick 内跑完）；`indirect`（可选，缺省 false）= 分析里遇到过**未证明界限**的计算跳转（`jr rX`），此时 `cost` 是保守上界（codegen 的跳表惯用法已能精确建模，不会置此位）。多芯片取最坏的一块。逐段提示字段（`idle`/`poll`/`writeTargets`）在 `ic10c tick --json` 的 `segments[]` 中提供，不在 `build --json` 里；`poll-loop` 会由 `build --tick-warn` 报告。 |
 | `score` | 两个硬上限的分数（**取更差的一维**分档）：`lines`/`lineLimit`/`lineUsed`、`tickWorst`/`tickLimit`/`tickUsed`、`ticksPerRound`、`grade`（`D` = 超了某个上限；`A`/`B`/`C` 按余量）。它是**静态最坏**分：最坏路径可能几乎不走不到，用 `ic10c tick --run N` 看实测稳态。 |
 | `diagnostics[]` | 诊断列表，按源码位置排序。 |
 
@@ -84,8 +87,7 @@ ic10c build --json <file.icg>
 编译器会把**一次性设备写入**（`Mode`、`On`、常量 `Setting` 等，操作数全为编译期常量）外提到 loader：
 设备状态是持久的，这些写入只需在安装时执行一次。范围有两类：
 
-- **序言里**的（循环外、支配循环头）：**全自动、不可关闭**，会与「不拆分」的产物比较取更短的 runtime；
-  触发条件是 runtime 超过 128 行，或程序本来就需要 loader（有 `data` 表）；
+- **序言里**的（循环外、支配循环头）：在 runtime 超过行数上限、或程序本来就需要 loader（有 `data` 表）时自动外提；否则可用 `--extract-setup` 强制外提（会与「不拆分」产物比较取更短 runtime）；
 - **循环内每轮无条件重复**的（常量的重复断言通常是冗余的）：**只在显式 `--extract-setup` 时**才做 ——
   它改变"设备被写几次"，而设备可能故意对每次写作出反应（弹簧式按钮/杆）。
   条件臂里的写**不动**（状态机 `if mode == 0 { d0.On = 1 }` 外提后再次进入该状态就不会置位），
@@ -96,8 +98,7 @@ ic10c build --json <file.icg>
 （若有）与外提的设置写入；桥接程序应先跑 loader 再写 runtime。runtime 自身仍
 ≤128 行。loader 超过 128 行时改用 `data.loaders[]` 分块，按序全部运行。
 
-序言的外提是**全自动、不可关闭**的（无对应开关），并会与「不拆分」的产物比较、取
-runtime 更短者，所以拆分只会减小 runtime。
+序言外提在 runtime 超限或已有 `data` loader 时自动发生；`--extract-setup` 可强制它（并外提循环内每轮重复写），并与「不拆分」的产物比较、取 runtime 更短者。
 
 > ⚠ **`--fast` 会让这些字段随候选变化**：`--fast` 按每-tick 最坏指令数为候选评分，
 > 而「把设置写留在 runtime 序言里（yield 之前）」本身就缩短了 yield 之后的最坏路径，
@@ -126,8 +127,8 @@ runtime 更短者，所以拆分只会减小 runtime。
 | `severity` | `error` / `warning` / `note`。 |
 | `code` | 稳定、不本地化的标识符，可空。见下表。 |
 | `file` | 源文件名。 |
-| `range.start` / `range.end` | 1-based 行列 + 0-based 字节偏移。当编译器未记录 span 结束时 `end == start`。 |
-| `message` | 面向人的文本，跟随 `-L en\|zh`。 |
+| `range.start` / `range.end` | 1-based 行列 + 0-based 字节偏移（IO 错误的 range 目前可能为 0）；当编译器未记录 span 结束时 `end == start`。 |
+| `message` | 面向人的文本；编译器诊断目前为英文，`-L` 只本地化 CLI 帮助与部分 LSP 文本（不要依赖具体文案）。 |
 
 已定义的稳定 `code`：
 
@@ -144,6 +145,11 @@ runtime 更短者，所以拆分只会减小 runtime。
 | `stack-addr-range` | error | 栈地址超出 `[0, 511]` |
 | `codegen-error` | error | 代码生成失败（例如超出 128 行 / 4096 字节 / 90 字符） |
 | `io-error` | error | 读文件失败（`--json` 下也会输出 JSON） |
+| `setup-extract` | warning | 一次性设备写被外提到 loader（需先运行安装代码） |
+| `tick-budget` | warning | 最坏路径超出每 tick 指令预算（`--tick-warn`） |
+| `poll-loop` | warning | 无 yield 的忙等循环（含 `build --tick-warn` 与 LSP 提示） |
+| `fast-fallback` | warning | `--fast` 激进候选超预算，回退到入预算候选 |
+| `dispatch-tree-not-applied` | warning | `// icg: dispatch=tree` 不适用于当前 switch |
 
 ## 桥接建议
 

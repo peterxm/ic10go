@@ -159,13 +159,11 @@ ic10c build main.icg
 
 - loader 在数据段首槽 `base` 写入版本号；版本由表内容派生（CRC-32，见
   `sema.dataVersion`），所以表一变版本就变，无需手动维护。
-- runtime 启动时读该槽并比对，不符则 `jump(9999)` 停机：
+- runtime 启动时读该槽并比对，不符则跳转到 `max-lines + 1`（默认 129）停机：
 
   ```ic
   get r0 db <base>
-  sne r0 r0 <version>
-  beqz r0 4
-  j 9999
+  bne r0 <version> <limit+1>
   ```
 
 - `--no-data-check` / `--unsafe` 跳过校验（哨兵仍写入）。
@@ -234,10 +232,11 @@ VS Code `icg.dynamicStack`，默认关，或文件 pragma `// icg: dynamic-stack
 - `ic10c build --data-only`（只生成 / 更新 loader）
 - `ic10c run`：在 VM 里**自动先跑一次性 loader**（数据段 + 外提设置）再跑
   runtime，所以数据段程序也能直接 `run`（真机仍需先手动装一次 loader）。
-- **Loader 拆分**：loader 超过 128 行时自动切成多块（每块 ≤128 行），
-  必须按顺序运行。单块写 `<file>.data.ic`；多块写 `<file>.data.1.ic`、
-  `<file>.data.2.ic`…；JSON 里是 `data.loaders[]`。这样数据段可以超过
-  128 槽（上限是编译器区大小）。
+- **Loader 拆分**：loader 超过当前编辑器限制（行数 / 字节 / 单行字符数，由
+  `--max-lines` / `--max-bytes` / `--max-line` 配置，默认 128 / 4096 / 90）时自动切成多块，
+  每块都通过同一 `codegen.ValidateWith` 校验，必须按顺序运行。单块写 `<file>.data.ic`；
+  多块写 `<file>.data.1.ic`、`<file>.data.2.ic`…；JSON 里是 `data.loaders[]`。
+  `--data-only` 也按同一分块/写文件规则处理。这样数据段可以超过 128 槽（上限是编译器区大小）。
 - VSCode：“IC10 Go: 编译为 IC10” → 一个命令完成：把安装代码复制到
   剪贴板、在旁边预览运行代码，并提示“先跑安装代码、再用运行代码覆盖”；
   多块时逐块复制并提示继续。
@@ -264,7 +263,7 @@ VS Code `icg.dynamicStack`，默认关，或文件 pragma `// icg: dynamic-stack
 
 产物：runtime（≤128 行，去掉外提的写）+ loader（数据段写入 + 外提的设置写入）。
 CLI 自动写出 loader（`<file>.data.ic`），`--data-only` 也会带上设置写入；
-JSON 接口给出 `data.setup = true`。合并后的 loader 超过 128 行时自动拆成多块
+JSON 接口给出 `data.setup = true`。合并后的 loader 超过当前行/字节/行宽限制时自动拆成多块
 （见 §5.6）。
 
 实现：`internal/opt/setup.go` 的 `SplitSetup`；`pkg/ic10.CompileResult` 在
@@ -272,9 +271,7 @@ JSON 接口给出 `data.setup = true`。合并后的 loader 超过 128 行时自
 「拆分」与「不拆分」两种 runtime 都生成，由候选比较取**行数更短者**，所以拆分
 只会减小 runtime。
 
-**开关**：序言（循环外）的常量写外提仍是全自动、不可关闭的；循环内每轮无条件
-重复的常量写只在 `--extract-setup`（或环境变量 `IC10C_EXTRACT_SETUP`）时外提
-（见 `docs/plugin-api.md` 的 `data.setup` 一节）。
+**开关**：序言（循环外）的常量写外提在 runtime 超限或程序本来就需要 loader 时自动发生；在 runtime 放得下且没有 `data` 表时可用 `--extract-setup`（或 `IC10C_EXTRACT_SETUP`）强制外提。循环内每轮无条件重复的常量写只在 `--extract-setup` 时外提（见 `docs/plugin-api.md` 的 `data.setup` 一节）。
 
 > 语义前提：这些常量写被当作**一次性初始化**（设备状态持久）。若循环会改该
 > 设备、而序言想每 tick 复位它，外提后就不再每 tick 复位；这种情况目前只能靠
@@ -450,8 +447,8 @@ func main() {
 - ✅ 地址分配：默认 `top` 布局，数据段放**栈顶**（`base = 512 - size`），溢出从
   `base-1` 向下；`--data-layout middle` 则放固定槽 `256`，高地址留给溢出，
   溢出与数据段重叠时报错。
-- ✅ 版本哨兵：loader 写 `put db <base> <version>`；runtime 校验失败用
-  `jump(9999)` 停机（`--no-data-check` 可关）。
+- ✅ 版本哨兵：loader 写 `put db <base> <version>`；runtime 校验失败跳转到
+  `max-lines + 1`（默认 129）停机（`--no-data-check` 可关）。
 - ✅ loader 生成：`ic10.DataLoader` / `ic10c build --data-only`。
 - ✅ `switch tag table { ... }` 自动表化：常量 → 常量、连续整数 case、
   各 case 目标一致时，编译器为每个目标生成一张表，lower 为边界检查 +

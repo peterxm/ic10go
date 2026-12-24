@@ -37,7 +37,18 @@ dotnet build -c Release -p:StationeersDir="/path/to/Stationeers"
 `autoload` 填 `saves/` 下的存档名（留空则不自动载入）。载入在**主菜单场景出现后**才做（避免启动崩溃），`autoloadDelay` 只是最早尝试时间。
 
 ### 4. 搭测试台存档
-- 一个 IC host（例如 `A CHIP`）+ 一面 **LED**（`d0`，作输出）+ 一个 **Logic Memory**（作可写数值输入）。
+
+回归场景的规范接线（`A CHIP` 为主测试芯片）：
+
+| 端口 | 设备 | 用途 |
+|---|---|---|
+| `d0` | LED Display | 输出断言（全部场景） |
+| `d1` | Logic Dial | 只读物理输入（旋钮 `Setting` 不可写） |
+| `d2` | 备用 / 按钮 | 可空 |
+| `d3` | ElectronicsPrinter | 打印机/槽位/内存协议场景（缺失时这些场景会被接线预检点名拒绝） |
+| `d4` | Logic Memory | 可写数值输入（大部分场景） |
+| `d5` | 另一块 IC host（`B CHIP`） | 多芯片 `db:0` 通道互相通信 |
+
 - **不要用旋钮 / 按钮当输入**：物理输入（Dial / Button）的 `Setting` 只读，写不进去。
 - 设备 host（空调等）用 `db` 控制宿主本身。
 
@@ -151,7 +162,7 @@ mod 按 `RunSimulation` 自动分流：主机 / 单人走原来的直接调用�
 ## 3. 目录结构
 
 ```text
-tools/ingame-testbench/          # C# mod（StationeersLaunchPad 加载，无 Harmony）
+tools/ingame-testbench/          # C# mod（StationeersLaunchPad 加载；WriteTrace 用 Harmony 记录设备写）
   About/About.xml
   Ic10GoTestbench.csproj
   README.md
@@ -183,7 +194,7 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
 
 ```jsonc
 // 连接后服务端先发（无 id）
-{"event":"hello","mod":"ic10go-testbench","version":"0.3.5"}
+{"event":"hello","mod":"ic10go-testbench","version":"0.5.14"}
 
 // 请求
 {"id":1,"cmd":"ping","args":{}}
@@ -203,9 +214,9 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
 | cmd | args | result |
 |---|---|---|
 | `ping` | `{}` | `{version, gameVersion, paused, chips}` |
-| `chip.list` | `{}` | `[{id, name, prefab, line, lines, programmable, fp?, powered?, power?, pos?{x,y,z,yaw}}]` |
+| `chip.list` | `{}` | `{chips:[{id, name, prefab, line, lines, programmable, fp?, powered?, power?, pos?{x,y,z,yaw}}]}` |
 | `chip.select` | `{target:{id?|name?|index?}}` | `{chip}` |
-| `push` | `{code, loaders?:[string], reset?:bool}` | `{chip, lines, loaders, compileError?}` |
+| `push` | `{code, loaders?:[string], reset?:bool}`（`reset` 默认 `true`） | `{chip, lines, loaders, loaderOps, compileError?}`（`loaders`=运行的分块数，`loaderOps`=执行的 loader 指令数） |
 | `state` | `{include?:["registers","stack","devices","program","errors"]}` | `state`（见 §4.3） |
 | `set` | `{writes:[{port?,id?,conn?,logic,slot?,value}], force?:bool, pulse?:bool}` | `{applied:n}` |
 | `get` | `{reads:[{port?,id?,conn?,logic,slot?}]}` | `{values:[...]}` |
@@ -213,12 +224,12 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
 | `find` | `{name?, prefab?, max?}` | `{devices:[{id,name,prefab,logic,slots,…}]}`（扫世界设备；过滤用 `Thing.CustomName`，输出全 logic + 槽位） |
 | `net` | `{chip?}` | `{devices:[...]}`（**该芯片数据网络**的设备：`Device.DataCableNetwork.DataDeviceList`，即 `lb`/`lbn` 视角，接不接端口都能看） |
 | `writes` | `{clear?:bool, from?:int}` | `{writes:[{seq,id,device,logic,slot,value}], count}` |
-| `trace` | `{n:int}` | `{steps, hitCount, hits:[{pc,text,regs}]}`（逐条 `Execute(1)`，只回存储指令） |
+| `trace` | `{n:int}` | `{steps, hitCount, hits:[{pc,text,regs}], error?}`（逐条 `Execute(1)`，只回存储指令；芯片出错后立即停并返回 `error`，不重复执行故障指令） |
 | `program` | `{}` | `{lines, code}`（芯片当前 IC10 源码） |
 | `hud` | `{on?, clear?, offset?, target?:{x,y,z,label?}|{chip}|{player}|{id,label?}}` | `{on, offset, player?{x,y,z,yaw,pitch}, target?{x,y,z,label?,entity?}}`（`target.player` 可为在线玩家的 Human，也可是**离线但角色还在**的 Human 或**尸体袋**） |
 | `players` | `{}` | `[{name, self, online, body?, trackable?, dist?, pos?{x,y,z}}]`（来自 `Brain.PlayerBrains`，含**离线**玩家；`body:true` = 尸体袋，`trackable` = 世界里能找到实体可被 HUD 追踪；排序：**你 → 在线 → 离线(角色在) → 尸体袋 → 无实体**，同组按名字，再按距离） |
-| `run` | `{ticks:n, mode?:"step"|"realtime"}` | `{ticks, line}` |
-| `step` | `{ticks:n}` (alias of `run`) | `{ticks, line}` |
+| `run` | `{ticks:n, mode?:"step"}`（`ticks` ≤ 10000；`mode:"realtime"` 暂返回 `bad-request`） | `{ticks, requestedTicks?, line, error?}`（`ticks` 为实际执行数；芯片出错时提前停并带 `error`） |
+| `step` | `{ticks:n, mode?:"step"}` (alias of `run`) | `{ticks, line}` |
 | `runTo` | `{line:int, max?:int}` | `{steps, line, reached, error?}`（逐条 `Execute(1)` 直到 `LineNumber == line`，`max` 默认 20000；编辑器「运行到光标」用，一次往返替代 N 次。**芯片出错时立即停**——错误态下 `Execute` 不推进、且重跑出错指令有副作用（实测 `pop` 下溢会一直改目标寄存器）；`reached:false` 表示没走到该行。与 `trace` 一样，**只有能驱动该芯片的一方**才有效） |
 | `setreg` | `{reg?:"r0".."r15"\|"sp"\|"ra", stack?:int, value:number}` | `{reg\|index?, stack?, value}`（暂停时就地改 `r0..r15`、`sp`/`ra` 或栈槽，程序下一条指令即可见）。`sp`/`ra` 写的是 `_Registers[下标]` 这个值槽（mod ≥ 0.5.10；**绝不能写 `_StackPointerIndex`/`_ReturnAddressIndex` 本身**，那会把 sp 挪到普通寄存器上） |
 | `ports` | `{chip?}` | diagnostic: `Devices[]`, ids, labels, lookups |
@@ -226,7 +237,7 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
 | `pause` | `{on:bool}` | `{paused:bool, requested:bool}` — `paused` 是**实际**状态（见下） |
 | `watch` | `{on:bool, include?:[...], all?:bool}` | `{watching:bool}` |
 | `world.saves` | `{}` | `{saves:[name,...]}` |
-| `world.load` | `{save:name}` | `{result:"..."}` |
+| `world.load` | `{save:name}` | `{result:"..."}`（非主菜单状态返回 `not-at-menu`，不会卡死游戏） |
 | `world.state` | `{}` | `{state, world, paused}` |
 
 > **端口操作数**分两族。**设备本身**用 `dN` / `db` / `id:<ref>`；**电缆网络通道**再加一层连接号：
@@ -244,8 +255,9 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
 > 其余情况静默无效。mod 试过切换后**回读** `WorldManager.IsGamePaused`，没变就回退
 > `WorldManager.SetGamePause`，并把 `requested` 一起返回，调用方据此提示。
 
-> `state` also carries `paused` so a UI can show Pause/Resume. Save loading uses the
-> game's own `loadgame` console command (`Util.Commands.CommandLine`).
+> `state` also carries `paused` so a UI can show Pause/Resume. Save loading uses
+> `LoadHelper.LoadGame(path, station)` (the main-menu "load latest" path), not the
+> `loadgame` console command; it is only safe from the main menu.
 
 > `chip.list` 每个芯片还带 `pos`（host 的世界坐标 + `yaw`，供“去现场找这块芯片”）
 > 和 `fp`（程序源码的短哈希，**重启不变**）。`fp` 归一化规则：CRLF/CR→LF、去掉末尾空白，
@@ -264,8 +276,9 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
 > 端口设备用 `CircuitHousing.Devices[portIndex]`（已确认）；`ICircuitHolder.GetLogicableFromIndex`
 > 返回的是 `CableNetwork`，不是物理设备。`set` 默认校验 `CanLogicWrite`，`force:true` 跳过。
 
-错误 code：`bad-request`、`no-chip`、`no-device`、`unknown-logic`、`compile-error`、
-`not-paused`（`mode:"step"` 需先暂停）、`needs-host`（客户端写网络通道，见 §1.3）、`internal`。
+错误 code：`bad-request`、`no-chip`、`no-device`、`no-player`、`unknown-logic`、`slot-unsupported`、
+`loader-error`、`not-at-menu`（`world.load` 必须在主菜单）、`not-paused`（`mode:"step"` 需先暂停）、
+`needs-host`（客户端写网络通道/槽位，见 §1.3）、`internal`。
 
 ### 4.3 state 结构
 
@@ -283,8 +296,9 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
        {"port":1,"net":12334,"channels":[null,null,null,null,null,null,4,null]}
      ]}
   ],
-  "program": {"lines":37,"current":13},
-  "errors": {"code":"","line":-1}
+  "program": {"lines":37,"current":13},       // current = 当前 PC 所在行（四舍五入）
+  "paused": true,
+  "errors": {"code":"","compilation":false,"line":-1,"lineText":""}
 }
 ```
 
@@ -306,8 +320,7 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
   载入走 `LoadHelper.LoadGame(path, station)`（与主菜单「载入最新」同路径），**不是**
   `loadgame` 控制台命令（后者参数是世界 id，如 `Mars2`）。为避免在 `GameManager.Start`
   期间载入导致崩溃，会**等主菜单场景 `Base` 出现**后才载入（`autoloadDelay` 只是下限）。
-- **不需要 Harmony**（v1）：只用公开 API + 反射读私有字段；`Execute(int)` 用于单步。
-  若真机发现暂停时游戏仍自行 tick 导致重复执行，再在 M5 加 Harmony 门控。
+- **基础 API（v1）**：只用公开 API + 反射读私有字段；`Execute(int)` 用于单步，暂停用游戏自身暂停流程。
 - **设备写追踪**（v2）：唯一的 Harmony 用途——给全部 `ILogicable.SetLogicValue`
   实现挂前缀，记录每条 logic 写（`writes` 命令），用于对拍只写 logic
   （`Setting`/`Color`/`Mode`）的脚本。它也会记录**游戏自身**的写入（传感器等在
@@ -316,10 +329,11 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
   结果回写并发回。所有游戏 API 只在主线程调用。
 - **chip 定位**：遍历 `CircuitHolders.AllCircuitHolders`（`ICircuitHolder`），拿 `ProgrammableChip`；
   名字用挂载的 `CircuitHousing` / `Thing` 的昵称或预制体名。`chip.select` 设默认。
-- **push**：`Reset()` → `SetSourceCode(code)`（主板则 `InputFinished`）→ 先逐个跑 `loaders`
-  （每块写完 `Execute` 到结束）→ 再写 runtime。**客户端（`!RunSimulation`）**：改为
-  `SetSourceCode` + `ProgrammableChip.SendUpdate()` 把源码分片发给主机；loader 先发、等
-  ~0.8s 让主机跑一拍，再发 runtime（`SetSourceCode` 只复位代码、保留内存，数据段得以留存）。
+- **push**：`Reset()`（`reset:false` 时跳过）→ `SetSourceCode(code)` → 先逐个跑 `loaders`
+  （逐条 `Execute(1)`，按 PC 回绕/越过源码/错误判定结束，并设安全预算兜底）→ 再写 runtime。
+  **客户端（`!RunSimulation`）**：改为 `SetSourceCode` + `ProgrammableChip.SendUpdate()` 把源码分片发给主机；
+  loader 先发、等约 0.8s（延迟动作调度，不阻塞主线程）让主机跑一拍，再发 runtime
+  （`SetSourceCode` 只复位代码、保留内存，数据段得以留存）。
 - **set/get**：`GetLogicableFromIndex(port)` → 按 logic 名读 / 写；logic 名到 `LogicType`
   用内置表（与编译器同一份枚举）。槽位走 `slot` 参数。设备可来自端口，也可按 `ReferenceId`
   （`id`）——见 `device`/`find`/`net`。
@@ -339,6 +353,7 @@ testdata/bench/                  # 回归场景（counter / mem / ac / link + �
 ic10c testbench list                       # 列出芯片（含位置 pos 与程序指纹 fp）
 ic10c testbench players                    # 列出玩家（在线/离线，按到你的距离，标出自己）
 ic10c testbench ping                        # 连接自检
+ic10c testbench server|serverlist|netdump   # 当前网络会话 / 服务器列表 / 网络诊断转储
 ic10c testbench locate [--chip NAME]        # 这块芯片在哪（世界坐标）
 ic10c testbench locate --program <file.ic>  # 哪块芯片在跑这份程序（按源码指纹匹配）
 ic10c testbench locate --at X Y Z [--range N]  # 按坐标找：精确（四舍五入，忽略小数）+ N 格内的大致位置
@@ -347,23 +362,29 @@ ic10c testbench program [--chip N]          # 打印芯片当前 IC10 源码（�
 ic10c testbench push <file.icg> [--chip N] [--as NAME] [--stable-ins] [--nan-safe]  # 编译 + 上传
 ic10c testbench state [--chip N] [--all] [--json]
 ic10c testbench set d1.Setting=10 [...]      # 设置输入；也可按 ReferenceId：id:7030.Setting=2
+                                             # 槽位写：dN.slot[i].On=1 / db.slot[i].Open=1 / id:N.slot[i].Mode=1
                                              # --force 跳过只读校验；--pulse 先写 0 再写值，触发瞬态逻辑
-ic10c testbench step [N]                     # 推进芯片 N 个 tick（暂停下）
+ic10c testbench stackids --slot 3=NAME       # 把宿主栈里的设备 id 按名字/值解析出来
+ic10c testbench step [N]                     # 推进芯片 N 个 tick（自动暂停，结束后恢复）
+ic10c testbench trace [N]                    # 逐条执行 N 条指令并返回存储指令命中
+ic10c testbench runto --line N               # 运行到指定 IC10 行（逐条，自动暂停）
+ic10c testbench setreg --reg r3=5 ...        # 就地改寄存器/栈（--reg 或 --stack）
 ic10c testbench ports                        # 诊断：端口/设备接线映射
 ic10c testbench devices [--name F]           # 列出设备（id/预制体/名字/Setting），区分同名
 ic10c testbench device --ids 1,2             # 按 ReferenceId 读设备（readById），接不接端口都行
 ic10c testbench net [--chip N]               # 该芯片数据网络上的设备（lb/lbn 视角，无需接线）
 ic10c testbench find [--name F] [--prefab P] # 扫描世界设备（类似 lb/lbn）
 ic10c testbench pause [on|off]               # 暂停 / 恢复游戏（确定性）
-ic10c testbench saves                        # 列出存档
-ic10c testbench load <name>                  # 载入存档（游戏 loadgame 命令）
+ic10c testbench saves                        # 列出存档（协议命令 world.saves）
+ic10c testbench load <name>                  # 载入存档（LoadHelper.LoadGame；仅主菜单安全）
 ic10c testbench world                        # 游戏状态 / 当前世界 / 暂停
-ic10c testbench run <scenario.json> [--diff] # 跑场景并断言（会先暂停；**跑完保持暂停**，需 `pause off`）
+ic10c testbench run <scenario.json> [--diff] # 跑场景并断言（会先暂停，结束后恢复运行前状态）
 ic10c testbench watch [--json]               # 持续打印 state 事件
 ```
 
-> **暂停不会自动恢复**：`run` / `step` 为保证确定性会 `pause on`，但自动 `pause off`
-> 在真机不生效；测完请手动 `ic10c testbench pause off`（或按游戏的暂停键）。
+> **暂停状态会恢复**：`run` / `step` / `trace` / `runto` 为保证确定性会先暂停世界，
+> 结束后恢复运行前的暂停状态（如果运行前本来就是暂停则保持暂停）。`step` / `trace` / `runto`
+> 的协议 `step`/`run mode:"step"` 在未暂停时会返回 `not-paused`；CLI 已自动暂停。
 
 连接地址：`--addr 127.0.0.1:7800` 或环境变量 `IC10_BENCH_ADDR`。
 
@@ -375,7 +396,7 @@ mod ≥ 0.3.0 在屏幕左上角画一个小面板：自身 **X / Y / Z** 与 **
 - 设目标：`ic10c testbench hud --chip 118`（用该 host 的世界坐标）或 `ic10c testbench hud 669 192 -627`（直接给坐标）；`hud off` / `hud clear` / `hud`（查状态）。
 - 朝向与游戏内罗盘一致：`CameraController.CurrentCamera.transform.eulerAngles.y + 180`（这就是 StationeersUIMod 的 `HeadingDeg` 公式，用的也是它的 `CurrentCamera`；不要用 `Camera.main`，可能命中对着角色脸的人像相机）。若你的 HUD 用别的零度，`ic10c testbench hud --offset N` 可现场校准（只影响**朝向数字**，不影响箭头）。
 - **箭头是纯几何的**：由摄像机的世界朝向与目标方向算相对角，**不含**罗盘那 +180（否则箭头会正好指反 180°、提示“正前”却越走越远）。所以 `--offset` 无论怎么调，箭头方向都不变。
-- VSCode：在「IC10 测试台」树里**右键一块 host → Track in Game**，等价于 `hud --chip`；标题栏的 🔍 **Find Hosts by Position** 输入 `X Y Z`（+可选半径）即可按坐标找芯片（精确=四舍五入忽略小数，大致=半径内的按距离排序）。
+- VSCode：在「IC10 测试台」树里**右键一块 host → Track in Game**，等价于 `hud --chip`；标题栏 **More Testbench Actions（⋯）** 菜单里的 **Find Hosts by Position** 输入 `X Y Z`（+可选半径）即可按坐标找芯片（精确=四舍五入忽略小数，大致=半径内的按距离排序）。
 - 只画在**运行 mod 的那个进程**上，且仅在进入世界后出现（主菜单不画）。若 mod 跑在无头服务端，客户端看不到这个面板。
 
 ### 6.1 场景文件（JSON）
@@ -402,14 +423,19 @@ mod ≥ 0.3.0 在屏幕左上角画一个小面板：自身 **X / Y / Z** 与 **
 ### 6.2 差分（真机 vs VM）
 
 `--diff`：同一份编译产物 + 同一 `ports` 映射，在 `internal/vm` 里跑相同 `set/run`，
-逐 case 比较 `expect` 项与设备写入序列。用途有二：
+逐 case 比较：真机与 VM 的通过/失败、失败详情（含 `expect` 容差与 `expectReg`）、以及按
+场景 `ports` 过滤后的设备写入序列。比较前会按设备/逻辑/槽位折叠“值未变化”的重复写
+（游戏 store 路径不会重复写同值，而 VM 的 `OnWrite` 记录每条 store 指令）；这样不会把
+无状态变化的重复写误报成差异。用途：
 
 1. 验证真机与 VM 语义一致（发现 VM 偏差）；
 2. 验证优化不改变行为（回归安全网）。
 
 ### 6.3 退出码
 
-`0` 全通过；`1` 有断言失败；`2` 连接 / 编译 / IO 错误。输出人读摘要 + `--json` 机器格式。
+`0` 真机断言全部通过且 `--diff` 与 VM 完全一致；`1` 有断言失败、VM 失败或真机/VM 差异；
+`2` 连接 / 编译 / IO / 接线预检失败。输出人读摘要 + `--json` 机器格式（`--diff` 时保留
+顶层 `cases/passed/failed/envFailed`，并附加 `vm`、`diff` 与 `vmError?`）。
 
 ---
 
@@ -439,6 +465,10 @@ Activity Bar「IC10」
 
 ### 7.2 命令
 
+> 视图标题栏只保留 **Upload / Download / Refresh / Open Panel / More Testbench Actions（⋯）**；
+> 其余操作集中在 **More Testbench Actions** 分组 QuickPick 菜单与命令面板中（下表“入口”里的
+> “视图标题”泛指该菜单及其快捷入口）。
+
 | 命令 | 标题 | 入口 |
 |---|---|---|
 | `icg.bench.connect` | IC10: Connect to Game | 视图 / 状态栏 |
@@ -464,9 +494,10 @@ Activity Bar「IC10」
 | `icg.bench.loadSave` | IC10: Load Save | 视图标题（快速选择存档） |
 | `icg.bench.selectChip` | IC10: Select Chip | 树（点击某块 host） |
 | `icg.bench.track` | IC10: Track in Game (HUD compass) | 树（右键 host 或设备行）→ `hud --chip` / `hud --id`；面板每张设备卡的 **📍** 走同一条路 |
-| `icg.bench.trackPlayer` | IC10: Track a Player | 标题栏：列出玩家（按距离）→ 选中后 `hud --player`，罗盘实时指向该玩家 |
-| `icg.bench.findAt` | IC10: Find Hosts by Position | 标题栏 🔍：输入 `X Y Z`（+可选半径）→ QuickPick（精确忽略小数 / 大致按距离），选中即切芯片 |
-| `icg.bench.filterNear` / `clearNear` | IC10: Only Hosts Near Me (±4) / Show All | 标题栏漏斗：只显示玩家 ±4 格内的 host（空心/实心图标切换） |
+| `icg.bench.actions` | IC10: More Testbench Actions | 视图标题栏 `⋯`：按连接/上传/执行/检查/定位/服务器分组的统一操作菜单 |
+| `icg.bench.trackPlayer` | IC10: Track a Player | More Testbench Actions：列出玩家（按距离）→ 选中后 `hud --player`，罗盘实时指向该玩家 |
+| `icg.bench.findAt` | IC10: Find Hosts by Position | More Testbench Actions 🔍：输入 `X Y Z`（+可选半径）→ QuickPick（精确忽略小数 / 大致按距离），选中即切芯片 |
+| `icg.bench.filterNear` / `clearNear` | IC10: Only Hosts Near Me (±4) / Show All | More Testbench Actions 漏斗：只显示玩家 ±4 格内的 host（空心/实心图标切换） |
 | `icg.bench.setDevice` | IC10: Set Device Value | 树 / 面板（点击某个 logic 值，端口或网络设备都行） |
 | `icg.bench.devices` | IC10: Find Devices | 视图标题 / 面板（`find` → 设备表） |
 | `icg.bench.queryIds` | IC10: Look up ReferenceIds in File | 视图标题 / 面板（扫描当前 `.icg` 里 `readById`/`writeById` 用到的 ReferenceId） |
@@ -475,12 +506,12 @@ Activity Bar「IC10」
 
 ### 7.3 Webview「Chip State」面板
 
-- 顶栏：芯片名 + 连接圆点 + `Pause | Step | Run | Reset | Watch | Refresh`（`Pause` 在实时更新旁，暂停时变 `Resume` 并高亮；`Run` 显示 `icg.bench.runTicks`）。`Step` / `Run` 会先暂停世界，保证单步确定性。
-- 顶栏还有**过滤框**：按端口 / 设备名 / 预制体 / 逻辑名筛选设备卡片。
+- 顶栏：芯片名 + 连接圆点 + `Pause | Step | Ins | Run | Reset | Watch | Refresh`（`Pause` 在暂停时变 `Resume`；`Run` 显示 `icg.bench.runTicks`；`Ins` 单步一条指令）。`Step` / `Run` 会先暂停世界，保证单步确定性。
+- 标签页：**Overview | Devices | Network**（带数量徽标）；过滤框位于标签栏右侧，按端口/设备名/预制体/逻辑名筛选信号与设备卡片。
 - **Registers**：网格（r0–r15 / ra / sp），等宽数字；值变化时短暂高亮（绿色淡出）。**点任一格可改值**（`setreg`；暂停下的芯片会保留），鼠标悬停有提示；`sp`/`ra` 写的是 `_Registers` 里对应的值槽（mod ≥ 0.5.10）。
 - **Watch（变量）**：把 `.icg` 源码变量显示成 `名字 = 值 (寄存器·类型)` —— IC10 里寄存器是**复用**的，只看 `r0..r15` 读不出哪个是哪个。数据来自编译器 `build --json` 的调试表 **`vars`**（每条源码行上活跃的用户变量 → 物理寄存器），随上传记录；溢出到栈的变量不列。重新打开窗口后映射会持久化，对**已经在跑**的程序按源码**指纹**自动补全（不必重推）。原始 IC10 没有变量，回退成解析程序里已有的 `alias NAME rN`。面板里是 `Watch` 表，树里是「变量」分组。**点一行即改该变量当前所在的寄存器值**（`setreg`），和寄存器/栈格同一套交互。
 - **Stack**：默认**折叠**（`<details>`），展开后显示全部 512 槽，`sp` 行加色条。**点槽位可改值**。
-- **Devices**：每个设备一张**可折叠卡片**（`db` + `d0..d5`，空端口灰显 `empty`），带绑定标签与该设备的 logic 数量；展开看全部 logic，避免 `db` 那种几十条一次铺开。点击树里的 logic 可改输入；**面板里 logic 行同样可点击改值，行末 `⚡` 脉冲（写 0 再写 1）**。
+- **Devices / Network**：设备与网络设备分页显示；每个设备一张**可折叠卡片**（`db` + `d0..d5`，空端口灰显 `empty`），带绑定标签与该设备的 logic 数量；展开看全部 logic，避免 `db` 那种几十条一次铺开。点击树里的 logic 可改输入；**面板里 logic 行同样可点击改值，行末 `⚡` 脉冲（写 0 再写 1）**。
 - **追踪设备**：每张设备卡（DEVICES 与 NETWORK DEVICES）右上角有 **📍**，点了游戏内罗盘就指向该设备 —— 按 ReferenceId（`hud {id}`）解析，且 mod 追踪的是**实体本身**（`SetEntity`），所以装在漫游车上的设备罗盘会跟着走。没有 id 的条目（旧版 mod 的端口设备）不显示这个按钮。树里的设备项右键同样有「追踪」。
 - **Network Devices**：`d0..d5` 下方列出**当前选中芯片的数据网络**上的设备（mod 的 `net`，即 `lb`/`lbn` 视角，**接不接端口都能看/改**）。每台一张可折叠卡片，显示完整 logic + 槽位（`Occupied`/`Quantity`/`Class`/…）；点击值可改、行末 `⚡` 脉冲，与端口设备同一套交互（多人客户端下写入自动走主机权威路径）。在左边树里切换芯片会一并刷新。
 - **通道**：`IConnected` 设备（如 Logic Memory）每个**数据连接**折叠出一组「通道」——8 个 `Channel0..7`，同一根电缆上共享。行可点击改值、行末 `⚡` 脉冲；写路径同 `set`（端口设备用 `dN:<conn>`，网络设备用 `id:<ref>:<conn>`，见 §4.2 注）。客户端写通道会返回 `needs-host`（§1.3）。
@@ -539,7 +570,7 @@ Activity Bar「IC10」
 | **M5 增强** | 暂停下单步（`Execute`）、`pause`、`world.*`（列存档/载入/autoload） | ✅ |
 | **M6 待办** | 多芯片场景文件（一个 scenario 驱动多块芯片）、场景自动 spawn | ⏳ |
 | **M7 多人** | 客户端权威写入（交互 / `ISetable`）、芯片代码同步上传、`net`/`find`/`device` 与面板 Network Devices | ✅ 专用服务器验证 |
-| **M8 调试体验** | `runTo`（运行到光标：一次往返替代逐条单步，能驱动芯片的一方才有效）、`setreg`（暂停下就地改变量/寄存器/栈值）；`stackids`（把宿主栈里的设备 id 按名字解析成 `--stack-id`，客户端可用因为走 `find`） | ✅ 已实现，待真机复验（mod 0.5.8 / 扩展 0.7.69） |
+| **M8 调试体验** | `runTo`（运行到光标：一次往返替代逐条单步，能驱动芯片的一方才有效）、`setreg`（暂停下就地改变量/寄存器/栈值）；`stackids`（把宿主栈里的设备 id 按名字解析成 `--stack-id`，客户端可用因为走 `find`） | ✅ 已实现并真机复验（mod 0.5.8+ / 扩展 0.7.69+） |
 
 ---
 
@@ -557,6 +588,12 @@ Activity Bar「IC10」
 ---
 
 ## 11. 真机验证记录（2026-09-26）
+
+> **2026-12-24 复验（游戏 `0.2.6437.27829`，mod `0.5.14`）**：`WriteTrace` 脚本写入可见且
+> 去重（`d4.Setting=43` → 单条 write）；`state` 含 `paused`/`program.current` 与一致 `errors`；
+> `world.load` 在世界中返回 `not-at-menu` 不再卡死；`trace` 遇芯片错误停止并返回 `error`；
+> `step` 自动暂停并恢复原状态。回归场景 13 通过 / 0 断言失败 / 8 因当前测试存档 `d3` 是
+> LogicMemory（场景要求 ElectronicsPrinter）被接线预检拒绝；`s64` 的 loader 也因此报 `IncorrectLogicType`。
 
 在本机 Proton（BepInEx 5.4.23.5 + StationeersLaunchPad 0.5.1，游戏 `0.2.6428.27798`）
 上用两个 IC 封装（`A CHIP` / `B CHIP`，d0=LED、d1=Logic Dial、d5 互连）验证：
@@ -659,7 +696,7 @@ Activity Bar「IC10」
 | 面板 `Not connected` 但侧栏正常 / Watch 关不掉 / 展开状态被刷掉 | 旧版扩展的 webview / 渲染 bug | 装新版扩展（0.7.19+）并重载窗口 |
 | 树刷新失败 `Unable to refresh tree view` | 游戏重启后 pin 的芯片失效 | 新版会自动校验并重选；否则重载窗口 |
 | 设备 host 上跑带 `data` 表的程序异常 | 数据段访问方式 | 推送时加 `--data-access stack` |
-| `pause` 后游戏不可操作 | 旧版直接改 `WorldManager.IsGamePaused` | 更新 mod（改走 `PauseGameToggle`） |
+| `pause` 后游戏不可操作 | 旧版/回退直接改 `WorldManager.IsGamePaused` | 更新 mod（优先 `PauseGameToggle`；失败时才回退并可能冻结输入） |
 | 想禁止自动进档 | `autoload` 生效中 | 把 `autoload` 留空 / 删掉，或删 `testbench.json`；自动载入每次启动只做一次 |
 
 ---
@@ -675,19 +712,19 @@ BepInEx / LaunchPad 的**热加载不可靠**：换 DLL 后**没改动**的方�
 日志：`…/AppData/LocalLow/Rocketwerkz/rocketstation/Player.log`。
 
 ### 不要在游戏内用 `world.load` 载档
-`world.load` 只在**主菜单**可靠；在世界里调用会让世界卡在 `Loading` 并弹「启动游戏时发生失败」。
-崩了就杀进程重启（`autoload` 会恢复），**存档不会坏**（每 5 分钟自动存一份）。换档请回主菜单。
+`world.load` 只在**主菜单**可靠；直接在世界里调用会让世界卡在 `Loading` 并弹「启动游戏时发生失败」。
+现在的 mod 会在非主菜单状态返回 `not-at-menu` 拒绝载入（不会卡死游戏）；换档请回主菜单。
 
 ### `push` 会 `Reset()`，但 `Reset()` 保留栈
 `push` 每次都 `chip.Reset()` 再 `SetSourceCode`；实测 `Reset()` **保留 512 槽栈的内容**
 （寄存器 / `sp` / PC 会复位）。所以依赖栈状态的脚本，`push` 前后行为可能不同；要“同一状态跑两遍”，
 只能靠主菜单重载存档，或接受状态漂移（见下面的相位问题）。
 
-### 芯片的写**不走** `ILogicable.SetLogicValue`
-IC10 解释器把每行**编译成 `ProgrammableChip+_Operation` 的子类**，写在各子类自己的
-`Execute(index)` 里（`_Operation._SetDeviceValue` 也不是入口）。所以给 `SetLogicValue` 的
-全部实现挂 Harmony 前缀，只能看到**游戏自身**的写（传感器等 tick 时被写），**看不到芯片的写**。
-要看芯片的写，用 `trace`（逐条 `Execute(1)` + PC + 寄存器）在宿主机还原。
+### 设备写追踪（`writes`）与 `trace`
+`WriteTrace` 给全部 `ILogicable.SetLogicValue` 实现挂 Harmony 前缀，记录设备上的
+logic 写（含脚本通过 `s d0 On ...` 等指令产生的写，以及游戏自身 tick 写入）。
+2026-12-24 真机复核（游戏 `0.2.6437.27829`，mod `0.5.14+`）确认脚本写可被记录；
+需要逐条 PC / 寄存器命中时仍用 `trace`（逐条 `Execute(1)` + PC + 寄存器）。
 
 ### sp / ra 在 `_Registers` 里，位置由下标字段给出（2026-10-12 复核）
 

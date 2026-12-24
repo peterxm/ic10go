@@ -2,7 +2,7 @@
   "name": "icg",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.7.75",
+  "version": "0.7.76",
   "publisher": "ic10go",
   "license": "Apache-2.0",
   "engines": {
@@ -18,6 +18,7 @@
   "activationEvents": [
     "onLanguage:icg",
     "onLanguage:ic10",
+    "onView:icg.bench",
     "onCommand:icg.compile",
     "onCommand:icg.run",
     "onCommand:icg.decompile",
@@ -27,26 +28,43 @@
     "onCommand:icg.tick",
     "onCommand:icg.tickPanel",
     "onCommand:icg.restartServer",
-    "onView:icg.bench",
-    "onCommand:icg.bench.connect",
-    "onCommand:icg.bench.disconnect",
     "onCommand:icg.bench.push",
     "onCommand:icg.bench.pushAndBreak",
+    "onCommand:icg.bench.pull",
+    "onCommand:icg.bench.connect",
+    "onCommand:icg.bench.disconnect",
+    "onCommand:icg.bench.connectionMenu",
     "onCommand:icg.bench.refresh",
+    "onCommand:icg.bench.copyServer",
+    "onCommand:icg.bench.copyAddress",
+    "onCommand:icg.bench.serverSort",
+    "onCommand:icg.bench.pingServers",
     "onCommand:icg.bench.watch",
     "onCommand:icg.bench.runScenario",
     "onCommand:icg.bench.openPanel",
+    "onCommand:icg.bench.actions",
     "onCommand:icg.bench.pause",
+    "onCommand:icg.bench.step",
+    "onCommand:icg.bench.stepIns",
+    "onCommand:icg.bench.runTicks",
+    "onCommand:icg.bench.runToLine",
+    "onCommand:icg.bench.setValue",
+    "onCommand:icg.bench.reset",
+    "onCommand:icg.bench.ports",
+    "onCommand:icg.bench.devices",
+    "onCommand:icg.bench.queryIds",
+    "onCommand:icg.bench.writes",
+    "onCommand:icg.bench.compare",
+    "onCommand:icg.bench.exportStack",
     "onCommand:icg.bench.loadSave",
-    "onCommand:icg.bench.pulseDevice",
+    "onCommand:icg.bench.selectChip",
     "onCommand:icg.bench.track",
     "onCommand:icg.bench.trackPlayer",
     "onCommand:icg.bench.findAt",
     "onCommand:icg.bench.filterNear",
     "onCommand:icg.bench.clearNear",
-    "onCommand:icg.bench.stepIns",
-    "onCommand:icg.bench.step",
-    "onCommand:icg.bench.runTicks"
+    "onCommand:icg.bench.setDevice",
+    "onCommand:icg.bench.pulseDevice"
   ],
   "contributes": {
     "languages": [
@@ -79,6 +97,16 @@
       {
         "language": "icg",
         "path": "./snippets/icg.json"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "icg",
+        "scopes": {
+          "device": ["variable.other.device.icg", "variable.other"],
+          "logicType": ["constant.other.logictype.icg", "constant.other"],
+          "builtin": ["support.function.icg", "support.function"]
+        }
       }
     ],
     "configuration": {
@@ -337,6 +365,10 @@
         "icon": "$(debug-disconnect)"
       },
       {
+        "command": "icg.bench.connectionMenu",
+        "title": "%cmd.bench.connectionMenu%"
+      },
+      {
         "command": "icg.bench.refresh",
         "title": "%cmd.bench.refresh%",
         "icon": "$(refresh)"
@@ -373,6 +405,11 @@
         "command": "icg.bench.openPanel",
         "title": "%cmd.bench.openPanel%",
         "icon": "$(open-preview)"
+      },
+      {
+        "command": "icg.bench.actions",
+        "title": "%cmd.bench.actions%",
+        "icon": "$(ellipsis)"
       },
       {
         "command": "icg.bench.pause",
@@ -550,44 +587,9 @@
       ],
       "view/title": [
         {
-          "command": "icg.bench.findAt",
-          "when": "view == icg.bench",
-          "group": "navigation@0"
-        },
-        {
-          "command": "icg.bench.filterNear",
-          "when": "view == icg.bench && !icg.bench.nearOnly",
-          "group": "navigation@4.5"
-        },
-        {
-          "command": "icg.bench.clearNear",
-          "when": "view == icg.bench && icg.bench.nearOnly",
-          "group": "navigation@4.5"
-        },
-        {
-          "command": "icg.bench.trackPlayer",
-          "when": "view == icg.bench",
-          "group": "navigation@4.6"
-        },
-        {
-          "command": "icg.bench.serverSort",
-          "when": "view == icg.bench",
-          "group": "navigation@4.7"
-        },
-        {
-          "command": "icg.bench.pingServers",
-          "when": "view == icg.bench",
-          "group": "navigation@4.8"
-        },
-        {
           "command": "icg.bench.push",
           "when": "view == icg.bench",
           "group": "navigation@1"
-        },
-        {
-          "command": "icg.bench.pushAndBreak",
-          "when": "view == icg.bench",
-          "group": "navigation@1.1"
         },
         {
           "command": "icg.bench.pull",
@@ -595,84 +597,19 @@
           "group": "navigation@2"
         },
         {
-          "command": "icg.bench.runScenario",
+          "command": "icg.bench.refresh",
           "when": "view == icg.bench",
           "group": "navigation@3"
         },
         {
-          "command": "icg.bench.watch",
+          "command": "icg.bench.openPanel",
           "when": "view == icg.bench",
           "group": "navigation@4"
         },
         {
-          "command": "icg.bench.refresh",
+          "command": "icg.bench.actions",
           "when": "view == icg.bench",
           "group": "navigation@5"
-        },
-        {
-          "command": "icg.bench.pause",
-          "when": "view == icg.bench",
-          "group": "navigation@6"
-        },
-        {
-          "command": "icg.bench.step",
-          "when": "view == icg.bench",
-          "group": "navigation@7"
-        },
-        {
-          "command": "icg.bench.stepIns",
-          "when": "view == icg.bench",
-          "group": "navigation@8"
-        },
-        {
-          "command": "icg.bench.runTicks",
-          "when": "view == icg.bench",
-          "group": "navigation@9"
-        },
-        {
-          "command": "icg.bench.reset",
-          "when": "view == icg.bench",
-          "group": "navigation@10"
-        },
-        {
-          "command": "icg.bench.loadSave",
-          "when": "view == icg.bench",
-          "group": "navigation@10"
-        },
-        {
-          "command": "icg.bench.openPanel",
-          "when": "view == icg.bench",
-          "group": "navigation@11"
-        },
-        {
-          "command": "icg.bench.ports",
-          "when": "view == icg.bench",
-          "group": "navigation@12"
-        },
-        {
-          "command": "icg.bench.devices",
-          "when": "view == icg.bench",
-          "group": "navigation@12.5"
-        },
-        {
-          "command": "icg.bench.queryIds",
-          "when": "view == icg.bench",
-          "group": "navigation@12.6"
-        },
-        {
-          "command": "icg.bench.writes",
-          "when": "view == icg.bench",
-          "group": "navigation@13"
-        },
-        {
-          "command": "icg.bench.compare",
-          "when": "view == icg.bench",
-          "group": "navigation@14"
-        },
-        {
-          "command": "icg.bench.exportStack",
-          "when": "view == icg.bench",
-          "group": "navigation@15"
         }
       ],
       "commandPalette": [

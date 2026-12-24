@@ -80,11 +80,15 @@ type TableSwitchTarget struct {
 }
 
 type Info struct {
-	Consts    map[string]float64
-	RawConsts map[string]string
-	Devices   map[string]string // const NAME = dN (device alias)
-	Funcs     map[string]*FuncInfo
-	Main      *ast.FuncDecl
+	Consts map[string]float64
+	// ConstExprs holds top-level constants whose value is NaN. Folding them to
+	// a bare `nan` literal would halt the chip, so the lowerer evaluates the
+	// original expression at each use (the runtime instruction path).
+	ConstExprs map[string]ast.Expr
+	RawConsts  map[string]string
+	Devices    map[string]string // const NAME = dN (device alias)
+	Funcs      map[string]*FuncInfo
+	Main       *ast.FuncDecl
 	// Buses maps a `bus` name to its channel layout.
 	Buses map[string]*BusInfo
 	// BusBindings maps a `bus` name to this chip's default access point
@@ -121,6 +125,9 @@ func Check(file *ast.File, diags *diag.Bag) *Info {
 // registries, or ("", false) when the name is free.
 func (info *Info) existingName(name string) (string, bool) {
 	if _, ok := info.Consts[name]; ok {
+		return "constant", true
+	}
+	if _, ok := info.ConstExprs[name]; ok {
 		return "constant", true
 	}
 	if _, ok := info.RawConsts[name]; ok {
@@ -162,6 +169,7 @@ func (info *Info) nameTaken(name string, pos source.Pos, kind string, diags *dia
 func CheckWithOptions(file *ast.File, diags *diag.Bag, opts Options) *Info {
 	info := &Info{
 		Consts:        map[string]float64{},
+		ConstExprs:    map[string]ast.Expr{},
 		RawConsts:     map[string]string{},
 		Devices:       map[string]string{},
 		Funcs:         map[string]*FuncInfo{},
@@ -280,6 +288,10 @@ func CheckWithOptions(file *ast.File, diags *diag.Bag, opts Options) *Info {
 				dev = alias
 			} else if !isDevicePort(dev) {
 				diags.Errorf(b.Pos(), "unknown device %q", b.Device)
+				continue
+			}
+			if b.Conn < 0 || b.Conn > 7 {
+				diags.Errorf(b.Pos(), "connection index %d out of range [0..7]", b.Conn)
 				continue
 			}
 			info.BusBindings[d.Bus.Name] = BusConn{Device: dev, Conn: b.Conn}
@@ -406,6 +418,9 @@ func dataVersion(tables []*DataTable) float64 {
 // game assembler).
 func dataLiteral(e ast.Expr, consts map[string]float64) (string, bool) {
 	if v, ok := Eval(e, consts); ok {
+		if math.IsNaN(v) {
+			return "", false // a data literal must never be a bare `nan`
+		}
 		return formatDataValue(v), true
 	}
 	if sel, ok := e.(*ast.SelectorExpr); ok {
@@ -416,11 +431,14 @@ func dataLiteral(e ast.Expr, consts map[string]float64) (string, bool) {
 	return "", false
 }
 
-// formatDataValue renders a numeric data value as an IC10 literal.
+// formatDataValue renders a numeric data value as an IC10 literal. NaN has no
+// literal form (a bare nan token halts the chip), so callers must reject it
+// before calling; the empty string is a defensive sentinel that then fails
+// loader generation instead of emitting `nan`.
 func formatDataValue(v float64) string {
 	switch {
 	case math.IsNaN(v):
-		return "nan"
+		return ""
 	case math.IsInf(v, 1):
 		return "pinf"
 	case math.IsInf(v, -1):
@@ -633,6 +651,9 @@ type evalState struct {
 	scope  []map[string]float64
 	steps  int
 	depth  int
+	// warn, when set, reports invalid constant math (NaN/±Inf results) at the
+	// offending source position while evaluating top-level constants.
+	warn func(pos source.Pos, format string, args ...any)
 }
 
 // maxEvalSteps bounds compile-time interpretation so a non-terminating loop in
@@ -649,6 +670,12 @@ const maxEvalDepth = 64
 // declaration walk uses evalPending, which is.
 func Eval(e ast.Expr, consts map[string]float64) (float64, bool) {
 	return (&evalState{consts: consts}).expr(e)
+}
+
+func (ev *evalState) warnf(pos source.Pos, format string, args ...any) {
+	if ev.warn != nil {
+		ev.warn(pos, format, args...)
+	}
 }
 
 func (ev *evalState) expr(e ast.Expr) (float64, bool) {
@@ -741,7 +768,83 @@ func (ev *evalState) binary(e *ast.BinaryExpr) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
+	if msg := evalBinWarn(e.Op, x, y); msg != "" {
+		ev.warnf(e.Pos(), "%s", msg)
+	}
 	return applyOp(e.Op, x, y)
+}
+
+// evalBinWarn mirrors the lowerer's constant-math warnings for the compile-time
+// evaluator used by top-level const/data declarations.
+func evalBinWarn(op token.Kind, x, y float64) string {
+	if math.IsNaN(x) || math.IsNaN(y) {
+		return ""
+	}
+	switch op {
+	case token.Slash:
+		if y == 0 {
+			if x == 0 {
+				return "0 / 0 yields NaN"
+			}
+			return "division by zero yields +Inf or -Inf"
+		}
+		if math.IsInf(x, 0) && math.IsInf(y, 0) {
+			return "inf / inf yields NaN"
+		}
+	case token.Percent:
+		if y == 0 {
+			return "modulo by zero yields NaN"
+		}
+	case token.Minus:
+		if math.IsInf(x, 0) && math.IsInf(y, 0) && x == y {
+			return "inf - inf yields NaN"
+		}
+	case token.Plus:
+		if math.IsInf(x, 0) && math.IsInf(y, 0) && x != y {
+			return "inf + (-inf) yields NaN"
+		}
+	case token.Star:
+		if (x == 0 && math.IsInf(y, 0)) || (y == 0 && math.IsInf(x, 0)) {
+			return "0 * inf yields NaN"
+		}
+	}
+	return ""
+}
+
+// evalBuiltinWarn reports a math builtin applied to constant arguments outside
+// its domain (all of which yield NaN in IC10).
+func evalBuiltinWarn(name string, a []float64) string {
+	if len(a) == 0 {
+		return ""
+	}
+	for _, v := range a {
+		if math.IsNaN(v) {
+			return ""
+		}
+	}
+	switch name {
+	case "sqrt":
+		if a[0] < 0 {
+			return "sqrt of a negative value yields NaN"
+		}
+	case "log":
+		if a[0] <= 0 {
+			return "log of a non-positive value is undefined"
+		}
+	case "asin", "acos":
+		if a[0] < -1 || a[0] > 1 {
+			return name + " of a value outside [-1, 1] yields NaN"
+		}
+	case "pow":
+		if len(a) >= 2 && a[0] < 0 && a[1] != math.Trunc(a[1]) {
+			return "pow of a negative base with a fractional exponent yields NaN"
+		}
+	case "atan2":
+		if len(a) >= 2 && a[0] == 0 && a[1] == 0 {
+			return "atan2(0, 0) is undefined"
+		}
+	}
+	return ""
 }
 
 // applyOp applies a pure binary operator. And/Or short-circuit and are handled
@@ -756,20 +859,12 @@ func applyOp(op token.Kind, x, y float64) (float64, bool) {
 		return x * y, true
 	case token.Slash:
 		// IEEE (review §2.9-G1): `1/0`→+Inf, `-1/0`→-Inf, `0/0`→NaN.
-		// Do not fold a NaN: a bare `nan` literal written to a device halts the
-		// chip (§2.9-G2), so NaN must stay a runtime `div`. ±Inf folds.
-		r := x / y
-		if math.IsNaN(r) {
-			return 0, false
-		}
-		return r, true
+		// The evaluator still returns the NaN so declarations can warn and keep
+		// the expression as a runtime `div` (a bare nan literal halts the chip).
+		return x / y, true
 	case token.Percent:
-		// `%0` → NaN (IEEE/G1). Keep NaN as a runtime op (§2.9-G2).
-		r := ic10Mod(x, y)
-		if math.IsNaN(r) {
-			return 0, false
-		}
-		return r, true
+		// `%0` → NaN (IEEE/G1); the declaration handling keeps it a runtime op.
+		return ic10Mod(x, y), true
 	case token.Amp:
 		return float64(int64(x) & int64(y)), true
 	case token.Pipe:
@@ -860,6 +955,9 @@ func (ev *evalState) call(e *ast.CallExpr) (float64, bool) {
 			return 0, false
 		}
 		args[i] = v
+	}
+	if msg := evalBuiltinWarn(id.Name, args); msg != "" {
+		ev.warnf(e.Pos(), "%s", msg)
 	}
 	return foldBuiltin(id.Name, args)
 }
@@ -1110,6 +1208,9 @@ func (ev *evalState) execStmt(s ast.Stmt) (float64, bool, evalFlow) {
 			y, ok := ev.expr(s.Rhs)
 			if !ok {
 				return 0, false, flowFail
+			}
+			if msg := evalBinWarn(bin, old, y); msg != "" {
+				ev.warnf(s.Pos(), "%s", msg)
 			}
 			v, ok := applyOp(bin, old, y)
 			if !ok || !ev.assign(id.Name, v) {
@@ -1527,6 +1628,7 @@ func evalPending(info *Info, diags *diag.Bag, consts []pendingConst, tables []pe
 		devs:   info.Devices,
 		data:   info.DataIndex,
 		dlen:   dlen,
+		warn:   func(pos source.Pos, format string, args ...any) { diags.Warnf(pos, format, args...) },
 	}
 	for _, pc := range consts {
 		v, ok := ev.expr(pc.expr)
@@ -1542,10 +1644,20 @@ func evalPending(info *Info, diags *diag.Bag, consts []pendingConst, tables []pe
 			continue
 		}
 		info.Consts[pc.name] = v
+		// A computed NaN must not become a bare `nan` literal (it halts the
+		// chip). Keep the expression so the lowerer can emit the runtime
+		// operation instead. An explicit `nan` literal stays a literal.
+		if math.IsNaN(v) && !isNaNLiteral(pc.expr) {
+			info.ConstExprs[pc.name] = pc.expr
+		}
 	}
 	for _, pt := range tables {
 		if pt.decl.Comp != nil {
-			vals, ok := ev.dataComp(pt.decl.Comp)
+			vals, ok, nan := ev.dataComp(pt.decl.Comp)
+			if nan {
+				diags.Errorf(pt.decl.Comp.Pos(), "data table %q evaluates to NaN; a data table cannot contain NaN (a bare nan literal halts the chip)", pt.decl.Name.Name)
+				continue
+			}
 			if !ok {
 				diags.Errorf(pt.decl.Comp.Pos(), "data table %q is not a compile-time expression", pt.decl.Name.Name)
 				continue
@@ -1554,7 +1666,11 @@ func evalPending(info *Info, diags *diag.Bag, consts []pendingConst, tables []pe
 			continue
 		}
 		for _, e := range pt.decl.Values {
-			lit, ok := ev.dataLiteral(e)
+			lit, ok, nan := ev.dataLiteral(e)
+			if nan {
+				diags.Errorf(e.Pos(), "data element evaluates to NaN; a data table cannot contain NaN (a bare nan literal halts the chip)")
+				continue
+			}
 			if !ok {
 				diags.Errorf(e.Pos(), "data element is not a compile-time expression")
 				continue
@@ -1564,35 +1680,52 @@ func evalPending(info *Info, diags *diag.Bag, consts []pendingConst, tables []pe
 	}
 }
 
+// isNaNLiteral reports whether e is just an explicit `nan` literal (possibly
+// parenthesised or signed), which the docs say does not warn.
+func isNaNLiteral(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return isNaNLiteral(x.X)
+	case *ast.UnaryExpr:
+		return isNaNLiteral(x.X)
+	case *ast.SpecialLit:
+		return x.Name == "nan"
+	}
+	return false
+}
+
 // dataLiteral renders a data/table element as an IC10 literal: a number, or a
 // game enum name such as LogicType.Open (emitted verbatim, resolved by the game
 // assembler).
-func (ev *evalState) dataLiteral(e ast.Expr) (string, bool) {
+func (ev *evalState) dataLiteral(e ast.Expr) (string, bool, bool) {
 	if v, ok := ev.expr(e); ok {
-		return formatDataValue(v), true
+		if math.IsNaN(v) {
+			return "", false, true
+		}
+		return formatDataValue(v), true, false
 	}
 	if sel, ok := e.(*ast.SelectorExpr); ok {
 		if id, ok := sel.X.(*ast.Ident); ok {
-			return id.Name + "." + sel.Sel.Name, true
+			return id.Name + "." + sel.Sel.Name, true, false
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 // dataComp evaluates a `data` comprehension `[ expr for i in lo..hi ]` at
 // compile time. The bounds must fold to integers and the result must fit the
 // persistent stack.
-func (ev *evalState) dataComp(c *ast.DataComp) ([]string, bool) {
+func (ev *evalState) dataComp(c *ast.DataComp) ([]string, bool, bool) {
 	lo, ok := ev.expr(c.Lo)
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	hi, ok := ev.expr(c.Hi)
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	if lo != math.Trunc(lo) || hi != math.Trunc(hi) || hi < lo || hi-lo+1 > maxDataGen {
-		return nil, false
+		return nil, false, false
 	}
 	ev.scope = append(ev.scope, map[string]float64{})
 	defer func() { ev.scope = ev.scope[:len(ev.scope)-1] }()
@@ -1600,13 +1733,16 @@ func (ev *evalState) dataComp(c *ast.DataComp) ([]string, bool) {
 	out := make([]string, 0, int(hi-lo)+1)
 	for i := lo; i <= hi; i++ {
 		ev.scope[len(ev.scope)-1][c.Var.Name] = i
-		lit, ok := ev.dataLiteral(c.Expr)
+		lit, ok, nan := ev.dataLiteral(c.Expr)
+		if nan {
+			return nil, false, true
+		}
 		if !ok {
-			return nil, false
+			return nil, false, false
 		}
 		out = append(out, lit)
 	}
-	return out, true
+	return out, true, false
 }
 
 // EvalRaw evaluates an expression to a raw IC10 constant: str("...") for a

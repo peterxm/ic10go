@@ -342,9 +342,9 @@ stack comp   9 @ [503..511] (data 9 + spills 0)
 
 - 默认：**单芯片 → private**，多芯片 → shared（`chip` 块存在时）。pragma 覆盖。
 - `private-stack` 下启用：
-  - **mem2reg**：常量用户槽提升为虚拟寄存器，删除其 `get/put/poke`；寄存器与栈
-    一样跨 tick 保留，因此跨 tick 状态仍正确（首 tick 寄存器为 0，与栈初值一致，
-    不发初始 load）。
+  - **mem2reg**：常量用户槽提升为虚拟寄存器，删除其 `get/put/poke`；跨 tick 状态仍正确。
+    对读先于写的槽会在新的 prologue 入口显式发 `Const 0` 初始化（回边跳回原入口不会再次清零），
+    不依赖寄存器初值。
   - **push/pop 消除**：同块内成对的 `push`/`pop` 删除并把被压值转发给 `pop` 的
     目标（块内不得有 `peek`/动态栈访问）。
   - **放宽 `deadStores`**：`yield`/`sleep` 不再把用户栈槽标 live（只对**芯片自己的
@@ -646,8 +646,8 @@ IC10 的栈是持久的（跨 tick、跨换代码保留），`.icg` 用它当**�
   版本哨兵占数据段首槽（`--no-data-check`/`--unsafe` 时仍写入，仅 runtime 不校验）。
 - **loader**：`internal/codegen` 之外由 `pkg/ic10.DataLoader` 生成，输出
   `put db addr value`（`--data-access stack` 时为 `poke addr value`）。
-- **runtime 校验**：`lower.emitDataCheck` 读哨兵，与数据内容派生的版本比对，
-  不符则 `jump(9999)` 停机。
+- **runtime 校验**：`lower.emitDataCheck` 读哨兵并与数据内容派生的版本比对，
+  不符则跳转到 `max-lines + 1`（默认 129）停机。
 - **`switch ... table` / `--auto-table`**：`internal/sema.buildTableSwitch` 把
   「常量 → 常量」的密集整数分支转成数据表，lower 为边界检查 + 查表。
 - **冲突检查**：`pkg/ic10.MaxStackDepth` 在 CFG 上静态求 `push` 最大深度；

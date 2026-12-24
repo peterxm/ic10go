@@ -55,16 +55,9 @@ coverage.txt
 !/ic10code/逻辑分拣器分拣矿石.ic
 !/ic10code/逻辑分拣器分拣矿石.icg
 
-# Stationeers-Workspace corpus (StormCircuit): the raw third-party .ic10 files
-# are kept locally only; the hand-written .icg ports are tracked.
-!/ic10code/stationeers-workspace/
-!/ic10code/stationeers-workspace/**
-/ic10code/stationeers-workspace/**/*.ic10
-
-# GitHub corpus: raw third-party .ic/.ic10 files are kept locally only; the
-# hand-written .icg ports are tracked.
-!/ic10code/github/
-!/ic10code/github/**
-/ic10code/github/**/*.ic10
-/ic10code/github/**/*.ic
+# Third-party community corpora (Stationeers-Workspace by StormCircuit and the
+# GitHub ports) have no redistribution license: keep them locally only. The
+# hand-written ports were previously tracked; do not re-include them here.
+/ic10code/stationeers-workspace/
+/ic10code/github/
 editors/vscode/*.vsix

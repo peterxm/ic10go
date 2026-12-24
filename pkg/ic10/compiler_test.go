@@ -165,10 +165,17 @@ func TestLogicOperandBareName(t *testing.T) {
 			t.Errorf("missing bare logic name %q in:\n%s", name, code)
 		}
 	}
-	// In a value position the qualified name is kept (a pure-data operation).
-	val := mustCompile(t, "func main() { d0.Setting = read(d1, LogicType.Activate) }")
-	if !strings.Contains(val, "LogicType.Activate") {
-		t.Errorf("value position should keep LogicType.Activate, got:\n%s", val)
+	// read/write with a constant LogicType.X also emit the bare name without
+	// materialising the enum into a register.
+	val := mustCompile(t, "func main() { d0.Setting = read(d1, LogicType.Temperature)\n write(d1, LogicType.On, 1) }")
+	if strings.Contains(val, "LogicType.") {
+		t.Errorf("read/write logic-type operand must be the bare name, got:\n%s", val)
+	}
+	if !strings.Contains(val, "l r") || !strings.Contains(val, "d1 Temperature") {
+		t.Errorf("constant read missing bare Temperature:\n%s", val)
+	}
+	if !strings.Contains(val, "s d1 On 1") {
+		t.Errorf("constant write missing bare On:\n%s", val)
 	}
 }
 
@@ -2470,5 +2477,48 @@ func TestSelectMinMaxUsesTheNativeInstruction(t *testing.T) {
 	}
 	if strings.Contains(code, "min ") {
 		t.Errorf("a NaN operand must not fold to min:\n%s", code)
+	}
+}
+
+// Size must report every chip in a multi-chip program, matching each chip's
+// compiled line count rather than only chips[0].
+func TestSizeMultiChipReportsEachChip(t *testing.T) {
+	src := []byte(`chip a {
+    func main() { d0.On = 1 }
+}
+chip b {
+    func helper(x num) num {
+        y := x + 1
+        z := y * 2
+        return z
+    }
+    func main() {
+        d1.Setting = helper(d2.Setting)
+        d3.Setting = helper(d4.Setting)
+    }
+}
+`)
+	rep, err := ic10.Size("m.icg", src, ic10.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Chips) != 2 {
+		t.Fatalf("chips = %d, want 2: %+v", len(rep.Chips), rep)
+	}
+	if rep.Chips[0].Name != "a" || rep.Chips[1].Name != "b" {
+		t.Fatalf("chip names = %q, %q", rep.Chips[0].Name, rep.Chips[1].Name)
+	}
+	res, diags, err := ic10.CompileResult("m.icg", src, ic10.Options{})
+	if err != nil || diags.HasErrors() {
+		t.Fatalf("compile: %v %v", err, diags.Diags)
+	}
+	for i, ch := range rep.Chips {
+		want := strings.Count(res.Chips[i].Code, "\n")
+		if ch.Total != want {
+			t.Errorf("chip %s size total = %d, compiled lines = %d", ch.Name, ch.Total, want)
+		}
+	}
+	if rep.Chips[0].Total >= rep.Chips[1].Total {
+		t.Errorf("expected chip b (%d lines) to be larger than chip a (%d)", rep.Chips[1].Total, rep.Chips[0].Total)
 	}
 }

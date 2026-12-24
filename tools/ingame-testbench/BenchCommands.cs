@@ -49,6 +49,7 @@ namespace Ic10Go.Testbench
                 case "program": return ProgramCmd(args);
                 case "writes": return Writes(args);
                 case "run": return Run(args);
+                case "step": return Run(args); // alias of run; mode:"step" enforces pause
                 case "runTo": return RunTo(args);
                 case "setreg": return SetReg(args);
                 case "reset": return Reset(args);
@@ -127,15 +128,51 @@ namespace Ic10Go.Testbench
 
         // -- program ----------------------------------------------------------
 
+        private static void ParsePush(JObject args, out string code, out List<string> loaders, out bool reset)
+        {
+            code = (string)args["code"];
+            if (string.IsNullOrEmpty(code)) throw new BenchError("bad-request", "push needs \"code\"");
+            loaders = new List<string>();
+            var lt = args["loaders"];
+            if (lt != null && lt.Type != JTokenType.Null)
+            {
+                var l = lt as JArray;
+                if (l == null) throw new BenchError("bad-request", "push \"loaders\" must be an array of strings");
+                foreach (var t in l)
+                {
+                    if (t == null || t.Type == JTokenType.Null) continue;
+                    loaders.Add((string)t);
+                }
+            }
+            reset = true;
+            var rt = args["reset"];
+            if (rt != null && rt.Type != JTokenType.Null)
+            {
+                if (rt.Type != JTokenType.Boolean)
+                    throw new BenchError("bad-request", "push \"reset\" must be a boolean");
+                reset = (bool)rt;
+            }
+        }
+
         private static JObject Push(JObject args)
         {
-            string code = (string)args["code"];
-            if (string.IsNullOrEmpty(code)) throw new BenchError("bad-request", "push needs \"code\"");
-            var loaders = new List<string>();
-            var l = args["loaders"] as JArray;
-            if (l != null) foreach (var t in l) loaders.Add((string)t);
+            ParsePush(args, out string code, out var loaders, out bool reset);
             var h = ResolveChip(args["chip"]);
-            return GameApi.Push(h, code, loaders);
+            return GameApi.Push(h, code, loaders, reset);
+        }
+
+        /// <summary>
+        /// Intercepts commands that must not block the Unity main thread. A
+        /// multiplayer-client push defers its host waits via plugin.RunAfter and
+        /// returns true; everything else falls through to Execute().
+        /// </summary>
+        public static bool TryDispatchAsync(string cmd, JObject args, TestbenchPlugin plugin, Action<JObject, Exception> complete)
+        {
+            if (cmd != "push") return false;
+            if (args == null) args = new JObject();
+            ParsePush(args, out string code, out var loaders, out bool reset);
+            var h = ResolveChip(args["chip"]);
+            return GameApi.PushClientAsync(h, code, loaders, reset, plugin.RunAfter, complete);
         }
 
         private static JObject Reset(JObject args)
@@ -148,7 +185,50 @@ namespace Ic10Go.Testbench
 
         private static JObject Run(JObject args)
         {
-            int ticks = args["ticks"] != null ? (int)args["ticks"] : 1;
+            int ticks = 1;
+            var tk = args["ticks"];
+            if (tk != null && tk.Type != JTokenType.Null)
+            {
+                if (tk.Type != JTokenType.Integer)
+                    throw new BenchError("bad-request",
+                        "ticks must be an integer between 0 and " + GameApi.MaxRunTicks);
+                long raw;
+                try { raw = (long)tk; }
+                catch { throw new BenchError("bad-request", "ticks is out of range"); }
+                if (raw < 0 || raw > GameApi.MaxRunTicks)
+                    throw new BenchError("bad-request",
+                        "ticks must be between 0 and " + GameApi.MaxRunTicks + " (got " + raw + ")");
+                ticks = (int)raw;
+            }
+            string mode = "";
+            var mt = args["mode"];
+            if (mt != null && mt.Type != JTokenType.Null)
+            {
+                if (mt.Type != JTokenType.String)
+                    throw new BenchError("bad-request", "run \"mode\" must be \"step\" or \"realtime\"");
+                mode = ((string)mt ?? "").Trim().ToLowerInvariant();
+            }
+            if (mode == "step")
+            {
+                if (!GameApi.Paused())
+                    throw new BenchError("not-paused",
+                        "run mode \"step\" requires a paused world; send pause {on:true} first " +
+                        "(only the host of a single-player or client-less server can pause)");
+            }
+            else if (mode == "realtime")
+            {
+                // Waiting for real game ticks would require an async command
+                // completion; this synchronous protocol cannot do that, so fail
+                // clearly rather than silently behaving like mode "step".
+                throw new BenchError("bad-request",
+                    "run mode \"realtime\" is not supported by the synchronous testbench protocol; " +
+                    "pause and use mode \"step\", or omit mode");
+            }
+            else if (mode != "")
+            {
+                throw new BenchError("bad-request",
+                    "unknown run mode \"" + mode + "\" (want \"step\" or \"realtime\")");
+            }
             var h = ResolveChip(args["chip"]);
             return GameApi.Run(h, ticks);
         }
@@ -262,6 +342,9 @@ namespace Ic10Go.Testbench
             return new JObject { ["applied"] = applied };
         }
 
+        // Set write entries accept slot alongside logic; GameApi.SetLogic
+        // implements it via ISlotWriteable.SetLogicValue(LogicSlotType, slot, value).
+
         private static JObject Get(JObject args)
         {
             var h = ResolveChip(args["chip"]);
@@ -276,13 +359,16 @@ namespace Ic10Go.Testbench
                 if (dev == null)
                     throw new BenchError("no-device", byId ? ("no device with id " + r["id"]) : ("no device on port " + r["port"]));
                 bool hasSlot = r["slot"] != null;
-                double v = GameApi.GetLogic(dev, (string)r["logic"], hasSlot ? (int)r["slot"] : 0, hasSlot);
-                values.Add(new JObject
+                int slotId = hasSlot ? (int)r["slot"] : 0;
+                double v = GameApi.GetLogic(dev, (string)r["logic"], slotId, hasSlot);
+                var item = new JObject
                 {
                     ["port"] = byId ? ("id:" + r["id"]) : (string)r["port"],
                     ["logic"] = (string)r["logic"],
                     ["value"] = GameApi.Num(v),
-                });
+                };
+                if (hasSlot) item["slot"] = slotId;
+                values.Add(item);
             }
             return new JObject { ["values"] = values };
         }
@@ -351,6 +437,9 @@ namespace Ic10Go.Testbench
             int steps = 0;
             for (int i = 0; i < n; i++)
             {
+                // Like runTo: an errored chip stops advancing, and re-running
+                // the faulting instruction repeats its side effects, so stop.
+                if (GameApi.ErrorOf(h.Chip) != null) break;
                 int pc = -1;
                 try { pc = (int)h.Chip.LineNumber; } catch { }
                 string text = pc >= 0 && pc < src.Length ? src[pc].Trim() : "";
@@ -365,7 +454,10 @@ namespace Ic10Go.Testbench
                 try { h.Chip.Execute(1); } catch { break; }
                 steps++;
             }
-            return new JObject { ["steps"] = steps, ["hitCount"] = hits.Count, ["hits"] = hits };
+            var outObj = new JObject { ["steps"] = steps, ["hitCount"] = hits.Count, ["hits"] = hits };
+            var err = GameApi.ErrorOf(h.Chip);
+            if (err != null) outObj["error"] = err;
+            return outObj;
         }
 
         /// <summary>program {} returns the chip's current IC10 source, so a chip

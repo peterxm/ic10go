@@ -552,6 +552,34 @@ func TestSignatureHelp(t *testing.T) {
 	if !strings.Contains(out, "add(a num, b num)") {
 		t.Errorf("signature help missing function signature:\n%s", out)
 	}
+	if !strings.Contains(out, `"parameters":[`) || !strings.Contains(out, `"label":[4,9]`) || !strings.Contains(out, `"label":[11,16]`) {
+		t.Errorf("signature help missing or mis-ranged parameters:\n%s", out)
+	}
+}
+
+func TestSignatureHelpQualifiedMethods(t *testing.T) {
+	cases := []struct {
+		name       string
+		text       string
+		wantLabel  string
+		activeWant string
+	}{
+		{"batch", `func main() { batch.write(hash("StructureBattery"), "On", `, "batch.write(typeHash, logic, value)", `"activeParameter":2`},
+		{"sorter", `func main() { sorter.filterSortingClass(`, "sorter.filterSortingClass(op, class)", `"activeParameter":0`},
+		{"printer", `func main() { printer.executeRecipe(50, `, "printer.executeRecipe(quantity, prefabHash)", `"activeParameter":1`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pos := fmt.Sprintf(`,"position":{"line":0,"character":%d}`, len(tc.text))
+			out := openAndRequest(t, tc.name+".icg", tc.text, "textDocument/signatureHelp", pos)
+			if !strings.Contains(out, tc.wantLabel) {
+				t.Errorf("signature help missing %q:\n%s", tc.wantLabel, out)
+			}
+			if !strings.Contains(out, `"parameters":[`) || !strings.Contains(out, tc.activeWant) {
+				t.Errorf("signature help missing parameter info / active parameter:\n%s", out)
+			}
+		})
+	}
 }
 
 func TestCodeActionDidYouMean(t *testing.T) {
@@ -620,6 +648,25 @@ func TestInlayHintBudget(t *testing.T) {
 	out := openAndRequest(t, "ih.icg", "func main() { d0.On = 1 }", "textDocument/inlayHint", "")
 	if !strings.Contains(out, "IC10:") {
 		t.Errorf("inlay hint should show the budget:\n%s", out)
+	}
+	if !strings.Contains(out, "lines") || strings.Contains(out, " 行") {
+		t.Errorf("English inlay hint budget should be localized in English:\n%s", out)
+	}
+}
+
+func TestInlayHintDataAndChineseBudget(t *testing.T) {
+	src := "data T = [1, 2]\nfunc main() { x := 1\n d0.Setting = x + T[0] }"
+	out := runServer(t,
+		frame(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"locale":"zh-CN"}}`),
+		frame(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"ihzh.icg","text":`+jsonString(src)+`}}}`),
+		frame(`{"jsonrpc":"2.0","id":2,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"ihzh.icg"}}}`),
+		frame(`{"jsonrpc":"2.0","id":3,"method":"shutdown"}`),
+	)
+	if !strings.Contains(out, `": data"`) {
+		t.Errorf("inlay hint should annotate data tables with : data:\n%s", out)
+	}
+	if !strings.Contains(out, " 行") || !strings.Contains(out, "字节") || !strings.Contains(out, "寄存器") {
+		t.Errorf("Chinese inlay hint budget should be localized in Chinese:\n%s", out)
 	}
 }
 
@@ -803,7 +850,7 @@ func TestDocumentLinkSkipsModPrefabs(t *testing.T) {
 
 func TestModPackCompletesAndSkipsWiki(t *testing.T) {
 	dir := t.TempDir()
-	prefabs := `{"formatVersion":1,"gameVersion":"0.2.6428.27798","prefabs":[` +
+	prefabs := `{"formatVersion":1,"gameVersion":"0.2.6437.27829","prefabs":[` +
 		`{"name":"Text_K","hash":1448182275,"displayName":"Letter K"}]}`
 	if err := os.WriteFile(filepath.Join(dir, "prefabs.json"), []byte(prefabs), 0o644); err != nil {
 		t.Fatal(err)
@@ -973,6 +1020,9 @@ func TestCreateImportCodeAction(t *testing.T) {
 	out := openAndRequest(t, uri, text, "textDocument/codeAction", ","+diag)
 	if !strings.Contains(out, `"kind":"create"`) || !strings.Contains(out, "nope.icg") {
 		t.Errorf("expected a create-file quickfix:\n%s", out)
+	}
+	if !strings.Contains(out, `"documentChanges"`) || !strings.Contains(out, `"textDocument"`) || !strings.Contains(out, `"newText"`) {
+		t.Errorf("create-file quickfix should create the resource and insert initial text:\n%s", out)
 	}
 }
 
@@ -1209,5 +1259,78 @@ func TestIC10AliasRebindWarning(t *testing.T) {
 		"textDocument/hover", `,"position":{"line":0,"character":0}`)
 	if strings.Contains(out, "ic10-alias-rebind") {
 		t.Errorf("same-value re-alias should not warn:\n%s", out)
+	}
+}
+
+// TestConfigForwardingAndDidChangeConfiguration checks that compile options
+// reach the language server and that didChangeConfiguration re-publishes
+// diagnostics with the new options.
+func TestConfigForwardingAndDidChangeConfiguration(t *testing.T) {
+	src := "func main() { d0.Mode = 1; d0.On = 1; d0.Lock = 1; for { yield(); d1.On = d2.On } }\n"
+	out := runServer(t,
+		frame(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"extractSetup":true}}}`),
+		frame(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"cfg.icg","text":`+jsonString(src)+`}}}`),
+		frame(`{"jsonrpc":"2.0","id":2,"method":"shutdown"}`),
+	)
+	if !strings.Contains(out, `"loaderLines"`) {
+		t.Errorf("initializationOptions.extractSetup should produce a loader in stats:\n%s", out)
+	}
+
+	text := "func main() { d0.On = 1; d1.On = 1 }"
+	out = runServer(t,
+		frame(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`),
+		frame(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"lim.icg","text":`+jsonString(text)+`}}}`),
+		frame(`{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"icg":{"maxLines":1}}}}`),
+		frame(`{"jsonrpc":"2.0","id":2,"method":"shutdown"}`),
+	)
+	if !strings.Contains(out, "exceeding the 1 line limit") {
+		t.Errorf("didChangeConfiguration maxLines should update diagnostics:\n%s", out)
+	}
+}
+
+// TestMultiChipStatsLoops checks that multi-chip status/tick loops do not
+// duplicate chip 0 (the top-level result mirrors it) and name each chip.
+func TestMultiChipStatsLoops(t *testing.T) {
+	src := "chip a { func main() { for { yield()\n d0.On = 1 } } }\nchip b { func main() { for { yield()\n d1.On = 1 } } }\n"
+	out := runServer(t,
+		frame(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`),
+		frame(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"multi.icg","text":`+jsonString(src)+`}}}`),
+		frame(`{"jsonrpc":"2.0","id":2,"method":"shutdown"}`),
+	)
+	if n := strings.Count(out, `"spans":`); n != 2 {
+		t.Errorf("expected one tick loop per chip (got %d):\n%s", n, out)
+	}
+	for _, chip := range []string{"a", "b"} {
+		if n := strings.Count(out, `"chip":"`+chip+`"`); n != 1 {
+			t.Errorf("expected exactly one labelled loop for chip %s (got %d):\n%s", chip, n, out)
+		}
+	}
+}
+
+func TestApplyConfigCompileOptions(t *testing.T) {
+	s := New()
+	s.applyConfig(json.RawMessage(`{
+		"stableIns":true,"autoTable":true,"jumpTable":true,"relJump":true,
+		"legacyById":true,"fast":true,"unsafe":true,"dataLayout":"middle",
+		"dataAccess":"stack","maxLines":200,"maxBytes":8192,"maxLine":100,
+		"dynamicStack":true,"userStack":64,"redundantDeviceWrites":true,
+		"mergeRenamedTails":true,"extractSetup":true,"libDirs":["/tmp/libs"]
+	}`))
+	opts := s.compileOpts()
+	if !opts.StableInsOrder || !opts.AutoTable || !opts.JumpTable || !opts.RelJump ||
+		!opts.LegacyByID || !opts.Fast || !opts.Unsafe || opts.DataLayout != "middle" ||
+		!opts.DataAccessStack || opts.MaxLines != 200 || opts.MaxBytes != 8192 ||
+		opts.MaxLineLen != 100 || !opts.DynamicStack || opts.UserStackLimit != 64 ||
+		!opts.RedundantDeviceWrites || !opts.MergeRenamedTails || !opts.ExtractSetup {
+		t.Fatalf("compileOpts did not apply initialization options: %+v", opts)
+	}
+	if len(opts.LibDirs) != 1 || opts.LibDirs[0] != "/tmp/libs" {
+		t.Fatalf("libDirs = %v", opts.LibDirs)
+	}
+	// A partial update keeps the other options.
+	s.applyConfig(json.RawMessage(`{"icg":{"fast":false}}`))
+	opts = s.compileOpts()
+	if opts.Fast || !opts.StableInsOrder || opts.MaxLines != 200 {
+		t.Fatalf("partial didChangeConfiguration replaced unrelated options: %+v", opts)
 	}
 }

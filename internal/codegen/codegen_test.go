@@ -627,3 +627,19 @@ func TestDropNoOpBranchesCoversDeviceTests(t *testing.T) {
 		t.Errorf("a branch to the next line should be dropped:\n%s", code)
 	}
 }
+
+// The IC10 per-line limit counts characters (runes), not UTF-8 bytes.
+func TestValidateLineLengthCountsRunes(t *testing.T) {
+	line := strings.Repeat("中", MaxLineLen) + "\n"
+	if err := ValidateWith(line, Limits{LineLen: MaxLineLen}); err != nil {
+		t.Fatalf("%d-rune line should fit the %d-character limit: %v", MaxLineLen, MaxLineLen, err)
+	}
+	tooLong := strings.Repeat("中", MaxLineLen+1) + "\n"
+	err := ValidateWith(tooLong, Limits{LineLen: MaxLineLen})
+	if err == nil {
+		t.Fatal("expected a rune-count line length error")
+	}
+	if !strings.Contains(err.Error(), "91 characters") {
+		t.Errorf("error should report 91 characters, got: %v", err)
+	}
+}

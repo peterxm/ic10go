@@ -63,6 +63,10 @@ type Server struct {
 	root  string // workspace root (filesystem path), for workspace symbols
 	// libDirs are extra search roots for imports, from initializationOptions.
 	libDirs []string
+	// opts are the compile options forwarded by the client through
+	// initializationOptions / workspace/didChangeConfiguration, so editor
+	// diagnostics match compile/upload.
+	opts ic10.Options
 	// catalog is the embedded game tables plus the mod packs the client named in
 	// initializationOptions.modPacks. Base() unless packs were loaded.
 	catalog *builtin.Catalog
@@ -77,6 +81,111 @@ type Server struct {
 // New returns a Server.
 func New() *Server {
 	return &Server{docs: map[string]string{}, langs: map[string]string{}, importDiags: map[string]map[string]bool{}, catalog: builtin.Base()}
+}
+
+// applyConfig parses initializationOptions / didChangeConfiguration settings
+// (either flat or nested under "icg") into the server's compile options.
+// Missing keys keep their previous value.
+func (s *Server) applyConfig(raw json.RawMessage) {
+	var m map[string]json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &m) != nil {
+		return
+	}
+	if inner, ok := m["icg"]; ok {
+		var sub map[string]json.RawMessage
+		if json.Unmarshal(inner, &sub) == nil {
+			m = sub
+		}
+	}
+	getBool := func(key string, dst *bool) {
+		if v, ok := m[key]; ok {
+			var b bool
+			if json.Unmarshal(v, &b) == nil {
+				*dst = b
+			}
+		}
+	}
+	getInt := func(key string, dst *int) {
+		if v, ok := m[key]; ok {
+			var n int
+			if json.Unmarshal(v, &n) == nil {
+				*dst = n
+			}
+		}
+	}
+	getStrings := func(key string, dst *[]string) bool {
+		if v, ok := m[key]; ok {
+			var xs []string
+			if json.Unmarshal(v, &xs) == nil {
+				*dst = xs
+			}
+			return true
+		}
+		return false
+	}
+	var libDirs []string
+	if getStrings("libDirs", &libDirs) {
+		s.libDirs = libDirs
+	}
+	var modPacks []string
+	if getStrings("modPacks", &modPacks) {
+		s.loadPacks(modPacks)
+	}
+	if v, ok := m["dataLayout"]; ok {
+		var layout string
+		if json.Unmarshal(v, &layout) == nil {
+			s.opts.DataLayout = layout
+		}
+	}
+	if v, ok := m["dataAccess"]; ok {
+		var access string
+		if json.Unmarshal(v, &access) == nil {
+			s.opts.DataAccessStack = access == "stack"
+		}
+	}
+	getBool("stableIns", &s.opts.StableInsOrder)
+	getBool("dynamicStack", &s.opts.DynamicStack)
+	getInt("userStack", &s.opts.UserStackLimit)
+	getBool("redundantDeviceWrites", &s.opts.RedundantDeviceWrites)
+	getBool("mergeRenamedTails", &s.opts.MergeRenamedTails)
+	getBool("extractSetup", &s.opts.ExtractSetup)
+	getBool("autoTable", &s.opts.AutoTable)
+	getBool("jumpTable", &s.opts.JumpTable)
+	getBool("relJump", &s.opts.RelJump)
+	getBool("legacyById", &s.opts.LegacyByID)
+	getBool("fast", &s.opts.Fast)
+	getBool("unsafe", &s.opts.Unsafe)
+	getInt("maxLines", &s.opts.MaxLines)
+	getInt("maxBytes", &s.opts.MaxBytes)
+	getInt("maxLine", &s.opts.MaxLineLen)
+}
+
+// compileOpts returns the compile options shared by every LSP feature.
+func (s *Server) compileOpts() ic10.Options {
+	opts := s.opts
+	opts.LibDirs = s.libDirs
+	return opts
+}
+
+// didChangeConfiguration applies changed icg settings and re-publishes the
+// diagnostics of every open document so they match the new compiler options.
+func (s *Server) didChangeConfiguration(w *bufio.Writer, params json.RawMessage) {
+	var p struct {
+		Settings json.RawMessage `json:"settings"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil || len(p.Settings) == 0 {
+		return
+	}
+	s.applyConfig(p.Settings)
+	s.flushPackLog(w)
+	uris := make([]string, 0, len(s.docs))
+	for uri := range s.docs {
+		uris = append(uris, uri)
+	}
+	sort.Strings(uris)
+	for _, uri := range uris {
+		s.publish(w, uri)
+	}
 }
 
 // Run serves the connection until EOF or an exit notification.
@@ -104,15 +213,13 @@ func (s *Server) Run(r io.Reader, w io.Writer) error {
 				Workspaces []struct {
 					URI string `json:"uri"`
 				} `json:"workspaceFolders"`
-				InitializationOptions struct {
-					LibDirs  []string `json:"libDirs"`
-					ModPacks []string `json:"modPacks"`
-				} `json:"initializationOptions"`
+				InitializationOptions json.RawMessage `json:"initializationOptions"`
 			}
 			_ = json.Unmarshal(msg.Params, &init)
 			s.zh = strings.HasPrefix(strings.ToLower(init.Locale), "zh")
-			s.libDirs = init.InitializationOptions.LibDirs
-			s.loadPacks(init.InitializationOptions.ModPacks)
+			if len(init.InitializationOptions) > 0 {
+				s.applyConfig(init.InitializationOptions)
+			}
 			switch {
 			case len(init.Workspaces) > 0:
 				s.root = fileURIToPath(init.Workspaces[0].URI)
@@ -128,7 +235,7 @@ func (s *Server) Run(r io.Reader, w io.Writer) error {
 						"change":    1, // full
 					},
 					"completionProvider": map[string]any{
-						"triggerCharacters": []string{"."},
+						"triggerCharacters": []string{".", "\"", "/"},
 						"resolveProvider":   true,
 					},
 					"documentFormattingProvider": true,
@@ -219,7 +326,7 @@ func (s *Server) Run(r io.Reader, w io.Writer) error {
 		case "ic10/prefabs":
 			s.prefabTable(writer, msg.ID)
 		case "workspace/didChangeConfiguration":
-			// Settings are applied at process start (env); nothing to do here.
+			s.didChangeConfiguration(writer, msg.Params)
 		default:
 			if len(msg.ID) > 0 && string(msg.ID) != "null" {
 				replyError(writer, msg.ID, -32601, "method not found: "+msg.Method)
@@ -434,11 +541,10 @@ func (s *Server) publish(w *bufio.Writer, uri string) {
 	// imported file resolve in the editor. A non-file URI (tests, buffers)
 	// keeps the single-buffer behaviour.
 	name := uri
-	opts := ic10.Options{}
+	opts := s.compileOpts()
 	if p := fileURIToPath(uri); p != "" {
 		name = p
 		opts.Imports = true
-		opts.LibDirs = s.libDirs
 	}
 	compiled, diags, err := ic10.CompileResult(name, []byte(text), opts)
 	items := []lspDiagnostic{}
@@ -1441,10 +1547,11 @@ func (s *Server) prefabTable(w *bufio.Writer, id json.RawMessage) {
 // log line, not a failed startup: the game tables still work, and leaving the
 // editor half-initialized would be worse.
 func (s *Server) loadPacks(specs []string) {
+	base := builtin.Base()
 	if len(specs) == 0 {
+		s.catalog = base
 		return
 	}
-	base := builtin.Base()
 	packs := make([]*builtin.Pack, 0, len(specs))
 	for _, spec := range specs {
 		p, err := builtin.LoadPackSpec(spec)

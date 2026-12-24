@@ -299,3 +299,43 @@ func TestBuildJSONChips(t *testing.T) {
 		t.Errorf("chip b code:\n%s", res.Chips[1].Code)
 	}
 }
+
+// Each chip's JSON carries its own data segment/loader; a chip without data
+// reports data.needed=false even when a later chip needs a loader.
+func TestBuildJSONPerChipData(t *testing.T) {
+	src := `chip a {
+    func main() { d0.On = 1 }
+}
+chip b {
+    data T = [10, 20]
+    func main() { for { yield(); d1.Setting = T[0] } }
+}
+`
+	res, err := ic10.BuildJSON("m.icg", []byte(src), ic10.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK {
+		t.Fatalf("ok = false, diagnostics: %+v", res.Diagnostics)
+	}
+	if len(res.Chips) != 2 {
+		t.Fatalf("chips = %d, want 2", len(res.Chips))
+	}
+	a, b := res.Chips[0].Data, res.Chips[1].Data
+	if a.Needed || a.Loader != "" || a.Start != 0 || a.End != 0 {
+		t.Errorf("first chip should have no data/loader: %+v", a)
+	}
+	if !b.Needed || b.Loader == "" || !strings.Contains(b.Loader, "put db") {
+		t.Errorf("second chip should have a loader: %+v", b)
+	}
+	if b.Sentinel == 0 || b.Start != b.Sentinel || b.End < b.Start {
+		t.Errorf("second chip data range is incomplete: %+v", b)
+	}
+	if b.Access != "get" || b.Layout != "top" {
+		t.Errorf("second chip access/layout = %q/%q", b.Access, b.Layout)
+	}
+	// Top-level fields remain compatible (mirroring the first chip).
+	if res.Data.Needed || res.Data.Loader != "" {
+		t.Errorf("top-level data should still mirror the first chip: %+v", res.Data)
+	}
+}

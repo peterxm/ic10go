@@ -307,7 +307,7 @@ var Commands = []Command{
 		},
 	},
 	{
-		Name: "run", Args: "<file.icg> [--steps N | --ticks N] [--set name.logic=v] [--device name=hash[,namehash]] [--seed N] [--strict] [--dump] [--json] [--trace] [--raw] [--stable-ins]",
+		Name: "run", Args: "<file.icg> [--steps N | --ticks N] [--set name.logic=v] [--device name=hash[,namehash]] [--wire dev:conn,dev:conn ...] [--seed N] [--strict] [--dump] [--json] [--trace] [--raw] [--stable-ins]",
 		Summary: text{EN: "compile and run in the built-in VM", ZH: "编译并在内置 VM 中运行"},
 		Long: text{
 			EN: "Compile the file and run it in the built-in IC10 VM, then print\n" +
@@ -317,12 +317,17 @@ var Commands = []Command{
 				"128 instructions). Use --trace to print every executed instruction,\n" +
 				"--dump for registers/stack/PC/clock, --json for machine-readable state,\n" +
 				"--seed N for a different rand() stream, and --strict to error on\n" +
-				"unconnected devices / unknown ReferenceIds like the game does.",
+				"unconnected devices / unknown ReferenceIds like the game does.\n" +
+				"With --wire GROUP (repeatable, e.g. --wire db:0,d0:0) multi-chip\n" +
+				"access points are wired explicitly and the default db:0 sharing is\n" +
+				"disabled; without --wire every chip's db:0 shares one network.",
 			ZH: "编译文件并在内置 IC10 VM 中运行，然后打印设备状态。无需进游戏即可调试。\n\n" +
 				"用 --set 初始化设备（可重复）。--steps 跑 N 条指令；--ticks 改跑 N 个芯片\ntick" +
 				"（一 tick 到 yield/sleep 结束，或满 128 条指令）。--trace 打印每条执行的\n" +
 				"指令，--dump 打印寄存器/栈/PC/时钟，--json 输出机器可读状态，--seed N 换\n" +
-				"一组 rand() 序列，--strict 像真机那样对未连接设备/未知 ReferenceId 报错。",
+				"一组 rand() 序列，--strict 像真机那样对未连接设备/未知 ReferenceId 报错。\n" +
+				"多芯片可用 --wire 组（可重复，如 --wire db:0,d0:0）显式并网并禁用默认 db:0 共享；\n" +
+				"不传 --wire 时所有芯片的 db:0 默认共享同一网络。",
 		},
 		Flags: []Flag{
 			{Long: "--steps", Arg: "N", Desc: text{
@@ -340,6 +345,10 @@ var Commands = []Command{
 			{Long: "--device", Arg: "name=hash[,namehash]", Desc: text{
 				EN: "give a device a prefab hash so batch.* can match it (repeatable)",
 				ZH: "给设备设置预制体 hash，供 batch.* 匹配（可重复）",
+			}},
+			{Long: "--wire", Arg: "dev:conn,dev:conn", Desc: text{
+				EN: "multi-chip: wire these access points together (repeatable; replaces default db:0 wiring)",
+				ZH: "多芯片：把这些访问点并为一网（可重复；显式指定时取代默认 db:0 并网）",
 			}},
 			{Long: "--seed", Arg: "N", Desc: text{
 				EN: "seed for rand() (default 0)",
@@ -479,7 +488,7 @@ var Commands = []Command{
 	},
 	{
 		Name: "size", Args: "<file.icg>",
-		Summary: text{EN: "break the line budget down by function", ZH: "按函数拆分行预算"},
+		Summary: text{EN: "break the line budget down by function / chip", ZH: "按函数 / 芯片拆分行预算"},
 		Long: text{
 			EN: "Compile the file and print how many IC10 lines each source function\n" +
 				"contributes. Inlined functions are counted once per call site, so the\n" +
@@ -490,7 +499,7 @@ var Commands = []Command{
 				"累计，因此占比最大的函数最值得简化或外提。\n" +
 				"含控制流的函数能精确归属；纯顺序的内联代码会归到调用者。",
 		},
-		Flags:    []Flag{dataLayoutFlag, unsafeFlag, autoTableFlag, maxLinesFlag, maxBytesFlag, maxLineFlag, libDirsFlag, commonHelp},
+		Flags:    []Flag{dataLayoutFlag, unsafeFlag, autoTableFlag, spillFlag, maxLinesFlag, maxBytesFlag, maxLineFlag, libDirsFlag, commonHelp},
 		Examples: []string{"ic10c size blink.icg"},
 	},
 	{
@@ -612,7 +621,7 @@ var Commands = []Command{
 		},
 	},
 	{
-		Name: "testbench", Args: "ping|list|players|locate|hud|push|state|program|set|stackids|step|trace|ports|pause|runto|setreg|run|watch|saves|load|world [--addr H:P] [--chip NAME] [--json]",
+		Name: "testbench", Args: "ping|list|players|server|serverlist|netdump|locate|hud|push|state|program|set|stackids|step|trace|ports|devices|device|net|find|pause|runto|setreg|run|watch|saves|load|world [--addr H:P] [--chip NAME] [--json]",
 		Summary: text{EN: "drive the in-game testbench mod", ZH: "驱动游戏内测试台 mod"},
 		Long: text{
 			EN: "Talk to the ic10go-testbench mod running in Stationeers over NDJSON/TCP\n" +
@@ -624,6 +633,8 @@ var Commands = []Command{
 				"  list                      list programmable chips\n" +
 				"  players                   list players (nearest first)\n" +
 				"  server                    the game's current network session (server address)\n" +
+				"  serverlist                server-browser list (name/address/players/latency)\n" +
+				"  netdump                   raw network diagnostic dump (JSON)\n" +
 				"  locate [--chip NAME]      where a chip is (world position)\n" +
 				"                            --program FILE: find the chip(s) running it\n" +
 				"                            --at X Y Z: find hosts by position; --range N\n" +
@@ -632,7 +643,9 @@ var Commands = []Command{
 				"  push <file.icg>           compile and upload (runs any loader first; build flags like --nan-safe apply)\n" +
 				"  state                     registers / stack / devices\n" +
 				"  program                   print the chip's current IC10 source\n" +
-				"  set d1.Setting=10 ...     set device values (dN.Logic=value or id:N.Logic=value)\n" +
+				"  set d1.Setting=10 ...     set device values (dN.Logic=value, id:N.Logic=value,\n" +
+				"                            or dN.slot[i].Logic=value / db.slot[i].Logic=value)\n" +
+				"  stackids --slot 3=NAME    resolve device ids stored in host stack slots\n" +
 				"  step [N]                  advance the chip N game ticks (paused)\n" +
 				"  trace [N]                 execute N instructions one at a time (paused)\n" +
 				"  ports                     dump how ports/devices are wired (diagnostic)\n" +
@@ -647,14 +660,16 @@ var Commands = []Command{
 				"  run <scenario.json>       run a scenario and assert expectations\n" +
 				"  watch                     stream live state events\n" +
 				"  saves                     list save folders\n" +
-				"  load <name>               load a save (game's loadgame command)\n" +
+				"  load <name>               load a save (LoadHelper.LoadGame; main menu only)\n" +
 				"  world                     game state / current world / paused\n\n" +
 				"`run` compiles scenario.program with scenario.args, uploads it, then runs\n" +
 				"each case (set / run ticks / expect). It pauses the world for a deterministic\n" +
-				"run and **leaves it paused** (the automatic resume does not take effect in\n" +
-				"game), so resume manually with `pause off`. With --diff the same cases also\n" +
-				"run in the built-in VM for comparison (it models the same per-tick budget: a\n" +
-				"tick ends at yield/sleep, or after 128 instructions).\n\n" +
+				"run and restores the previous pause state afterwards. With --diff the same\n" +
+				"cases also run in the built-in VM and are compared against the real chip:\n" +
+				"pass/fail, failure details and the per-case device write sequence (VM models\n" +
+				"the same per-tick budget: a tick ends at yield/sleep, or after 128 instructions).\n" +
+				"Exit 0 when everything matches, 1 on a failed assertion or REAL vs VM diff,\n" +
+				"2 when the rig/environment could not run.\n\n" +
 				"The mod lives in tools/ingame-testbench; see docs/ingame-testbench.md.",
 			ZH: "通过 NDJSON/TCP（默认 127.0.0.1:7800）与游戏内运行的 ic10go-testbench\n" +
 				"mod 通信：上传编译好的程序到芯片、读写设备值、单步执行，并读取寄存器、\n" +
@@ -674,7 +689,7 @@ var Commands = []Command{
 				"  push <file.icg>           编译并上传（必要时先跑 loader；可用 --nan-safe 等构建开关）\n" +
 				"  state                     寄存器 / 栈 / 设备\n" +
 				"  program                   打印芯片当前 IC10 源码\n" +
-				"  set d1.Setting=10 ...     设置设备值（dN.Logic=值 或 id:N.Logic=值）\n" +
+				"  set d1.Setting=10 ...     设置设备值（dN.Logic=值、id:N.Logic=值，或 dN.slot[i].Logic=值 / db.slot[i].Logic=值）\n" +
 				"  stackids --slot 3=NAME    把宿主栈里的设备 id 按名字/值解析出来，供 minify --stack-id 用\n" +
 				"  step [N]                  推进芯片 N 个游戏 tick（暂停下）\n" +
 				"  trace [N]                 逐条执行 N 条指令（暂停下）\n" +
@@ -690,13 +705,15 @@ var Commands = []Command{
 				"  run <scenario.json>       跑场景并断言期望值\n" +
 				"  watch                     持续推送实时状态事件\n" +
 				"  saves                     列出存档\n" +
-				"  load <name>               载入存档（游戏的 loadgame 命令）\n" +
+				"  load <name>               载入存档（LoadHelper.LoadGame；仅主菜单可靠）\n" +
 				"  world                     游戏状态 / 当前世界 / 暂停\n\n" +
 				"`run` 会用 scenario.args 编译 scenario.program，上传后逐个 case 执行\n" +
-				"（set / run 若干 tick / expect）。为保证确定性会先暂停世界，**跑完保持暂停**\n" +
-				"（自动恢复在真机不生效），需手动 `pause off` 恢复。\n" +
-				"加 --diff 会用内置 VM 跑同一组 case 做对比（VM 用同样的 tick 模型：\n" +
-				"一 tick 到 yield/sleep 结束，或满 128 条指令）。\n\n" +
+				"（set / run 若干 tick / expect）。为保证确定性会先暂停世界，跑完恢复运行前\n" +
+				"的暂停状态。\n" +
+				"加 --diff 会用内置 VM 跑同一组 case 并与真机结果对比：通过/失败、失败\n" +
+				"详情以及每个 case 的设备写序列（VM 用同样的 tick 模型：一 tick 到 yield/sleep\n" +
+				"结束，或满 128 条指令）。全部一致退出码 0，断言失败或真机/VM 有差异为 1，\n" +
+				"接线/环境无法运行为 2。\n\n" +
 				"mod 源码在 tools/ingame-testbench；协议见 docs/ingame-testbench.md。",
 		},
 		Flags: []Flag{
@@ -713,7 +730,15 @@ var Commands = []Command{
 			{Long: "--data-access", Arg: "get|stack", Desc: text{EN: "push: data-segment access; use `stack` on a device host (e.g. air conditioner)", ZH: "push：数据段访问方式；设备 host（如空调）用 `stack`"}},
 			{Long: "--all", Desc: text{EN: "state: include the whole stack", ZH: "state：返回整段栈"}},
 			{Long: "--force", Desc: text{EN: "set: write even if the device reports the logic as read-only", ZH: "set：即使设备报告该逻辑为只读也强制写入"}},
-			{Long: "--diff", Desc: text{EN: "run: also run the scenario in the built-in VM", ZH: "run：同时用内置 VM 跑场景做对比"}},
+			{Long: "--pulse", Desc: text{EN: "set: pulse the value (write 0 then 1)", ZH: "set：脉冲写值（先 0 后 1）"}},
+			{Long: "--interval", Arg: "MS", Desc: text{EN: "watch: push interval in milliseconds", ZH: "watch：推送间隔（毫秒）"}},
+			{Long: "--count", Arg: "N", Desc: text{EN: "watch: number of events to print before exiting", ZH: "watch：打印多少次事件后退出"}},
+			{Long: "--name", Arg: "F", Desc: text{EN: "devices/find: filter by device name", ZH: "devices/find：按设备名筛选"}},
+			{Long: "--prefab", Arg: "P", Desc: text{EN: "find: filter by prefab name", ZH: "find：按预制体名筛选"}},
+			{Long: "--ids", Arg: "1,2", Desc: text{EN: "device: read devices by ReferenceId", ZH: "device：按 ReferenceId 读设备"}},
+			{Long: "--id", Arg: "REFID", Desc: text{EN: "hud: track a device by ReferenceId", ZH: "hud：按 ReferenceId 追踪任意设备"}},
+			{Long: "--nan-safe", Desc: text{EN: "compile with NaN-safe comparison lowering", ZH: "编译时启用 NaN 安全比较"}},
+			{Long: "--diff", Desc: text{EN: "run: compare real-chip results and device writes against the built-in VM", ZH: "run：对比真机与内置 VM 的结果及设备写序列"}},
 			{Long: "--allow-rig-drift", Desc: text{
 				EN: "run: skip the check that the chip's wired devices match the scenario's ports",
 				ZH: "run：跳过“芯片接线与场景 ports 声明是否一致”的预检",
@@ -877,6 +902,34 @@ func Usage(l Lang) string {
 	writeFlag(&b, "IC10C_MAX_LINE", "", text{
 		EN: "override the IC10 per-line character limit (default 90)",
 		ZH: "覆盖 IC10 每行字符数上限（默认 90）",
+	}.get(l))
+	writeFlag(&b, "IC10C_USER_STACK", "", text{
+		EN: "override the fixed user stack size (default 128)",
+		ZH: "覆盖固定用户栈大小（默认 128）",
+	}.get(l))
+	writeFlag(&b, "IC10C_DYNAMIC_STACK", "", text{
+		EN: "compute the user-stack bound dynamically",
+		ZH: "动态计算用户栈边界",
+	}.get(l))
+	writeFlag(&b, "IC10C_EXTRACT_SETUP", "", text{
+		EN: "same as --extract-setup (also hoists repeated loop writes)",
+		ZH: "等价 --extract-setup（也会外提循环内重复写）",
+	}.get(l))
+	writeFlag(&b, "IC10C_REDUNDANT_DEVICE_WRITES", "", text{
+		EN: "remove repeated constant device writes (changes write trace)",
+		ZH: "删除重复常量设备写（改变写入序列）",
+	}.get(l))
+	writeFlag(&b, "IC10C_MERGE_RENAMED_TAILS", "", text{
+		EN: "merge structurally equal tail blocks (experimental)",
+		ZH: "合并结构相同尾块（实验性）",
+	}.get(l))
+	writeFlag(&b, "IC10C_NO_OUTLINE", "", text{
+		EN: "disable function outlining (inline only)",
+		ZH: "关闭函数外提（只内联）",
+	}.get(l))
+	writeFlag(&b, "IC10_BENCH_ADDR", "", text{
+		EN: "default testbench address (HOST:PORT)",
+		ZH: "测试台默认地址（HOST:PORT）",
 	}.get(l))
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "%s:\n", lblExamples.get(l))

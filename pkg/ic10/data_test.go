@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"ic10go/internal/codegen"
 	"ic10go/internal/vm"
 	"ic10go/pkg/ic10"
 )
@@ -472,5 +473,49 @@ func TestLargeDataLoaderCustomLimit(t *testing.T) {
 		if n := strings.Count(c, "\n"); n > 64 {
 			t.Errorf("loader chunk %d has %d lines, want <= 64", i, n)
 		}
+	}
+}
+
+// Stats counts per-line length in characters (runes), while Bytes remains the
+// UTF-8 byte size.
+func TestStatsLineLengthCountsRunes(t *testing.T) {
+	line := "s d0 Setting " + strings.Repeat("中", 5)
+	st := ic10.StatsOf(line + "\n")
+	if st.MaxLineLen != len("s d0 Setting ")+5 {
+		t.Errorf("MaxLineLen = %d, want %d characters", st.MaxLineLen, len("s d0 Setting ")+5)
+	}
+	if st.Bytes != len(line) {
+		t.Errorf("Bytes = %d, want %d", st.Bytes, len(line))
+	}
+}
+
+// SplitLoaderWithLimits must make every chunk satisfy lines, bytes AND per-line
+// character limits, and reject a single line that cannot fit.
+func TestSplitLoaderWithLimitsAllBudgets(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&b, "put db %d 1234567890\n", i)
+	}
+	loader := b.String()
+	limits := codegen.Limits{Lines: 4, Bytes: 80, LineLen: 25}
+	chunks, err := ic10.SplitLoaderWithLimits(loader, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) < 2 {
+		t.Fatalf("chunks = %d, want multiple chunks", len(chunks))
+	}
+	var joined strings.Builder
+	for i, c := range chunks {
+		if err := codegen.ValidateWith(c, limits); err != nil {
+			t.Errorf("chunk %d violates limits: %v\n%s", i, err, c)
+		}
+		joined.WriteString(c)
+	}
+	if joined.String() != loader {
+		t.Errorf("chunks do not rejoin to the original loader")
+	}
+	if _, err := ic10.SplitLoaderWithLimits("put db 1 "+strings.Repeat("9", 100)+"\n", codegen.Limits{Lines: 10, LineLen: 30}); err == nil {
+		t.Error("expected an error for a single line exceeding the per-line limit")
 	}
 }

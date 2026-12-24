@@ -129,6 +129,12 @@ func (c *Client) readLoop() {
 			c.mu.Lock()
 			ch := c.pending[*env.ID]
 			delete(c.pending, *env.ID)
+			if ch != nil && env.OK != nil && *env.OK {
+				// A successful matched response means the connection is healthy
+				// again; do not keep surfacing an old id-less error as if it
+				// explained a later command's timeout.
+				c.strayErr = nil
+			}
 			c.mu.Unlock()
 			if ch == nil {
 				continue
@@ -435,9 +441,17 @@ func (c *Client) Hud(args map[string]any) (*HudState, error) {
 
 // Push uploads compiled IC10 (optionally running loader chunks first).
 func (c *Client) Push(code string, loaders []string, chip any) (*PushResult, error) {
+	return c.PushOpts(code, loaders, chip, nil)
+}
+
+// PushOpts is Push with the optional `reset` flag (nil = mod default true).
+func (c *Client) PushOpts(code string, loaders []string, chip any, reset *bool) (*PushResult, error) {
 	args := map[string]any{"code": code}
 	if len(loaders) > 0 {
 		args["loaders"] = loaders
+	}
+	if reset != nil {
+		args["reset"] = *reset
 	}
 	if chip != nil {
 		args["chip"] = chip
@@ -451,15 +465,57 @@ func (c *Client) Push(code string, loaders []string, chip any) (*PushResult, err
 
 // PushResult is the result of a push.
 type PushResult struct {
-	Chip    Chip `json:"chip"`
-	Lines   int  `json:"lines"`
-	Loaders int  `json:"loaderOps"`
+	Chip  Chip `json:"chip"`
+	Lines int  `json:"lines"`
+	// Loaders is the historical `loaderOps` count (executed loader instructions).
+	Loaders int `json:"loaderOps"`
+	// LoaderChunks is the documented `loaders` field: how many loader chunks
+	// were applied (mod 0.5.14+).
+	LoaderChunks int `json:"loaders"`
 	// CompileError is the chip's error state immediately after the source was
 	// uploaded. The mod answers `ok:true` even when the program did not
 	// compile -- the chip simply keeps running its previous program -- so a
 	// caller that ignores this field silently asserts against the wrong
 	// binary (review B17).
 	CompileError *ChipErrors `json:"compileError"`
+}
+
+// WriteRecord is one device write reported by the mod's `writes` command
+// (the Harmony device-write trace). Slot is -1 for a normal logic write, or the
+// slot index for a `slot[i]` write. Port is filled in by the scenario runner
+// after mapping the device's ReferenceId to its scenario port; the mod itself
+// only reports ID/Device.
+type WriteRecord struct {
+	Seq    int64  `json:"seq,omitempty"`
+	ID     int64  `json:"id,omitempty"`
+	Device string `json:"device,omitempty"`
+	Logic  string `json:"logic"`
+	Slot   int    `json:"slot"`
+	Value  *Num   `json:"value"`
+	Port   string `json:"port,omitempty"`
+}
+
+// WritesResult is the result of the `writes` command.
+type WritesResult struct {
+	Writes []WriteRecord `json:"writes"`
+	Count  int           `json:"count"`
+}
+
+// Writes reads the device-write trace (and clears it when clear is true). from
+// skips entries before that log index (0 means all retained entries).
+func (c *Client) Writes(clear bool, from int) (*WritesResult, error) {
+	args := map[string]any{}
+	if clear {
+		args["clear"] = true
+	}
+	if from > 0 {
+		args["from"] = from
+	}
+	var res WritesResult
+	if err := c.CallInto("writes", args, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 // DeviceWrite sets one device logic value.
@@ -510,21 +566,43 @@ func (c *Client) Reset(chip any) error {
 
 // Run executes n ticks (the mod's `run`).
 func (c *Client) Run(ticks int, chip any) (*RunResult, error) {
+	return c.runCmd("run", ticks, "", chip)
+}
+
+// Step executes n ticks through the mod's `step` alias of `run`, requesting
+// mode:"step" so the mod verifies the world is paused (error code not-paused
+// otherwise).
+func (c *Client) Step(ticks int, chip any) (*RunResult, error) {
+	return c.runCmd("step", ticks, "step", chip)
+}
+
+// RunMode is Run with an explicit mode ("step" requires a paused world).
+func (c *Client) RunMode(ticks int, mode string, chip any) (*RunResult, error) {
+	return c.runCmd("run", ticks, mode, chip)
+}
+
+func (c *Client) runCmd(cmd string, ticks int, mode string, chip any) (*RunResult, error) {
 	args := map[string]any{"ticks": ticks}
+	if mode != "" {
+		args["mode"] = mode
+	}
 	if chip != nil {
 		args["chip"] = chip
 	}
 	var res RunResult
-	if err := c.CallInto("run", args, &res); err != nil {
+	if err := c.CallInto(cmd, args, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
 }
 
-// RunResult is the result of run.
+// RunResult is the result of run/step.
 type RunResult struct {
-	Ticks int     `json:"ticks"`
-	Line  float64 `json:"line"`
+	Ticks int `json:"ticks"`
+	// RequestedTicks is present when the mod stopped early (e.g. an error)
+	// before executing every requested tick.
+	RequestedTicks int     `json:"requestedTicks,omitempty"`
+	Line           float64 `json:"line"`
 	// Error is the chip's error state after the run. A chip stuck on an error
 	// line never advances (and re-running the faulting instruction has side
 	// effects), so "the step succeeded" is meaningless then -- the mod still
@@ -548,11 +626,13 @@ func (c *Client) Trace(n int, chip any) (*TraceResult, error) {
 	return &res, nil
 }
 
-// TraceResult is the result of trace.
+// TraceResult is the result of trace. Error is set when the chip was (or
+// became) stuck on an error line; trace stops instead of re-running it.
 type TraceResult struct {
-	Steps    int        `json:"steps"`
-	HitCount int        `json:"hitCount"`
-	Hits     []TraceHit `json:"hits"`
+	Steps    int         `json:"steps"`
+	HitCount int         `json:"hitCount"`
+	Hits     []TraceHit  `json:"hits"`
+	Error    *ChipErrors `json:"error,omitempty"`
 }
 
 // TraceHit is one executed storage instruction (set/get/put/poke/...) with the
@@ -675,6 +755,8 @@ func (c *Client) State(include []string, all bool, chip any) (*State, error) {
 // State is a chip snapshot.
 type State struct {
 	Chip Chip `json:"chip"`
+	// Paused is the world pause state at snapshot time (mod 0.5.14+).
+	Paused bool `json:"paused"`
 	// Registers maps a register name to its value; a nil entry is the protocol's
 	// null (never written / quiet NaN), NOT 0 (review B21).
 	Registers map[string]*Num `json:"registers"`
@@ -693,9 +775,11 @@ type Stack struct {
 	Values map[string]*Num `json:"values"`
 }
 
-// Program is program metadata.
+// Program is program metadata. Current is the chip's current line (program
+// counter line) as reported by mod 0.5.14+.
 type Program struct {
-	Lines int `json:"lines"`
+	Lines   int `json:"lines"`
+	Current int `json:"current"`
 }
 
 // Num is a JSON number that tolerates the game serializer's spellings and,
@@ -762,6 +846,7 @@ type ChipErrors struct {
 	Code        string `json:"code"`
 	Compilation bool   `json:"compilation"`
 	Line        int    `json:"line"`
+	LineText    string `json:"lineText,omitempty"`
 }
 
 // Error implements error, so a chip error state can be reported directly. The

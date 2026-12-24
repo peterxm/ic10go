@@ -4,12 +4,16 @@ import (
 	"fmt"
 	"sort"
 
+	"ic10go/internal/ast"
 	"ic10go/internal/codegen"
 	"ic10go/internal/diag"
 	"ic10go/internal/ir"
+	"ic10go/internal/lexer"
 	"ic10go/internal/opt"
+	"ic10go/internal/parser"
 	"ic10go/internal/regalloc"
 	"ic10go/internal/sema"
+	"ic10go/internal/source"
 )
 
 // SizeReport is the compiled program's IC10 line budget broken down by source
@@ -24,6 +28,21 @@ type SizeReport struct {
 	PeakLive int            // max virtual registers live at any program point
 	Spills   int            // stack slots used for register spilling
 	Stack    StackReport    // user vs compiler stack usage
+	// Chips holds one report per chip for a multi-chip program; empty for a
+	// single-chip program (where this report itself describes the program).
+	Chips []ChipSizeReport
+}
+
+// ChipSizeReport is one chip's size breakdown in a multi-chip program.
+type ChipSizeReport struct {
+	Name     string
+	Total    int
+	Limit    int
+	ByFunc   map[string]int
+	Outlined []string
+	PeakLive int
+	Spills   int
+	Stack    StackReport
 }
 
 // StackReport splits the persistent stack into the region user code may address
@@ -79,23 +98,98 @@ func SizeWithDiagnostics(name string, src []byte, opts Options) (*SizeReport, *d
 	if !opts.Fast {
 		opts.forceTree = dispatchTreePragma(src)
 	}
-	info, diags, private := parseAndCheck(name, src, opts)
-	if info == nil || diags.HasErrors() {
+	file := source.NewFile(name, src)
+	diags := &diag.Bag{}
+	toks := lexer.Tokenize(file, diags)
+	tree := parser.Parse(file, toks, diags)
+	if diags.HasErrors() {
 		return nil, diags, fmt.Errorf("compile failed")
 	}
+	if opts.Imports {
+		expandImports(tree, name, opts.LibDirs, diags)
+		if diags.HasErrors() {
+			return nil, diags, fmt.Errorf("compile failed")
+		}
+	}
+	common, chips := splitChips(tree)
+	private := resolvePrivateStack(src, len(chips) > 0)
+	if len(chips) == 0 {
+		info := checkInfo(tree, name, diags, opts)
+		if info.Main == nil {
+			diags.ErrorfCode("no-main", source.Pos{File: name, Line: 1, Col: 1}, "no main function found")
+		}
+		if info == nil || diags.HasErrors() {
+			return nil, diags, fmt.Errorf("compile failed")
+		}
+		rep, err := sizeInfo(info, opts, private, diags)
+		return rep, diags, err
+	}
+	rep := &SizeReport{}
+	var firstErr error
+	if top := topMain(common); top != nil {
+		diags.Errorf(top.Pos(), "top-level main cannot be mixed with chip blocks; move it into a chip")
+	}
+	for _, ch := range chips {
+		cdiags := &diag.Bag{}
+		info := checkInfo(&ast.File{Decls: mergeDecls(common, ch.Decls)}, name, cdiags, opts)
+		if info == nil {
+			mergeDiags(diags, cdiags)
+			continue
+		}
+		if info.Main == nil {
+			cdiags.ErrorfCode("no-main", ch.Name.Pos(), "chip %q has no main function", ch.Name.Name)
+		}
+		if cdiags.HasErrors() {
+			mergeDiags(diags, cdiags)
+			continue
+		}
+		cr, err := sizeInfo(info, opts, private, cdiags)
+		mergeDiags(diags, cdiags)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		rep.Chips = append(rep.Chips, ChipSizeReport{
+			Name:     ch.Name.Name,
+			Total:    cr.Total,
+			Limit:    cr.Limit,
+			ByFunc:   cr.ByFunc,
+			Outlined: cr.Outlined,
+			PeakLive: cr.PeakLive,
+			Spills:   cr.Spills,
+			Stack:    cr.Stack,
+		})
+		if len(rep.Chips) == 1 {
+			rep.Total, rep.Limit, rep.ByFunc, rep.Outlined = cr.Total, cr.Limit, cr.ByFunc, cr.Outlined
+			rep.PeakLive, rep.Spills, rep.Stack = cr.PeakLive, cr.Spills, cr.Stack
+		}
+	}
+	if diags.HasErrors() {
+		return nil, diags, firstErr
+	}
+	if len(rep.Chips) == 0 {
+		return nil, diags, firstErr
+	}
+	return rep, diags, firstErr
+}
+
+// sizeInfo analyses one checked program/chip and returns its size report.
+func sizeInfo(info *sema.Info, opts Options, private bool, diags *diag.Bag) (*SizeReport, error) {
 	opts.PrivateStack = private
 	cbag := &diag.Bag{}
 	res, err := compileInfo(info, opts, cbag)
 	mergeDiags(diags, cbag)
 	if err != nil {
-		return nil, diags, err
+		return nil, err
 	}
 	if res.plan == nil || res.Code == "" {
-		return nil, diags, fmt.Errorf("compile failed")
+		return nil, fmt.Errorf("compile failed")
 	}
 	fn, o, err := materializePlan(info, opts, res.plan)
 	if err != nil {
-		return nil, diags, err
+		return nil, err
 	}
 	reserved := info.DataSize
 	if fixedDataBase(o) > 0 {
@@ -104,13 +198,13 @@ func SizeWithDiagnostics(name string, src []byte, opts Options) (*SizeReport, *d
 	spillMode := regalloc.SpillDB
 	if o.SpillStack {
 		if fn.ReservedRegs[NumRegs-1] {
-			return nil, diags, fmt.Errorf("--spill stack uses r15 as its scratch register; reserveRegs must not include r15")
+			return nil, fmt.Errorf("--spill stack uses r15 as its scratch register; reserveRegs must not include r15")
 		}
 		spillMode = regalloc.SpillStack
 	}
 	colors, spillCount, err := regalloc.AllocateReservedSpillsMode(fn, NumRegs, reserved, spillMode)
 	if err != nil {
-		return nil, diags, err
+		return nil, err
 	}
 	if o.MergeRenamedTails {
 		if opt.MergeTailsRenamed(fn, colors) {
@@ -127,7 +221,7 @@ func SizeWithDiagnostics(name string, src []byte, opts Options) (*SizeReport, *d
 		NaNSafe:    o.NaNSafe,
 	})
 	if err != nil {
-		return nil, diags, err
+		return nil, err
 	}
 	report := &SizeReport{
 		Total:    rep.Total,
@@ -143,7 +237,7 @@ func SizeWithDiagnostics(name string, src []byte, opts Options) (*SizeReport, *d
 		}
 		sort.Strings(report.Outlined)
 	}
-	return report, diags, nil
+	return report, nil
 }
 
 // compilerBase returns the first stack slot the compiler owns: the data segment

@@ -3378,13 +3378,19 @@ func foldBin(op ir.BinOp, a, b *ir.Const) (*ir.Const, bool) {
 		return nil, false
 	}
 	x, y := a.V, b.V
+	fold := func(r float64) (*ir.Const, bool) {
+		if math.IsNaN(r) {
+			return nil, false // keep NaN as a runtime op (no bare nan literal)
+		}
+		return &ir.Const{V: r}, true
+	}
 	switch op {
 	case ir.Add:
-		return &ir.Const{V: x + y}, true
+		return fold(x + y)
 	case ir.Sub:
-		return &ir.Const{V: x - y}, true
+		return fold(x - y)
 	case ir.Mul:
-		return &ir.Const{V: x * y}, true
+		return fold(x * y)
 	case ir.Div:
 		// IEEE (review §2.9-G1). Do not fold a NaN result to a constant: a bare
 		// `nan` literal written to a device halts the chip (§2.9-G2), so NaN must
@@ -3412,9 +3418,9 @@ func foldBin(op ir.BinOp, a, b *ir.Const) (*ir.Const, bool) {
 	case ir.Shr:
 		return &ir.Const{V: float64(int64(x) >> uint(int64(y)&63))}, true
 	case ir.Min:
-		return &ir.Const{V: math.Min(x, y)}, true
+		return fold(math.Min(x, y))
 	case ir.Max:
-		return &ir.Const{V: math.Max(x, y)}, true
+		return fold(math.Max(x, y))
 	}
 	return nil, false
 }

@@ -78,13 +78,16 @@ var Docs = map[string]Doc{
 	"getd":    {"getd(id, addr)", "Read a device address by id (emits unified get).", "按设备 id 读取地址（生成统一 get）。"},
 	"putd":    {"putd(id, addr, v)", "Write a device address by id (emits unified put).", "按设备 id 写入地址（生成统一 put）。"},
 
-	"readReagent": {"readReagent(dev, mode, key)", "Read a device reagent (IC10 lr).", "读取设备反应物（IC10 lr）。"},
-	"logicalNor":  {"logicalNor(a, b)", "Bitwise NOR (IC10 nor).", "按位或非（IC10 nor）。"},
+	"readReagent":     {"readReagent(dev, mode, key)", "Read a device reagent (IC10 lr).", "读取设备反应物（IC10 lr）。"},
+	"readReagentById": {"readReagentById(id, mode, key)", "Read a device reagent from a device addressed by ReferenceId (IC10 lr rN).", "按设备 ReferenceId 读取反应物（IC10 lr rN）。"},
+	"logicalNor":      {"logicalNor(a, b)", "Bitwise NOR (IC10 nor).", "按位或非（IC10 nor）。"},
 
 	"read":          {"read(dev, lt)", "Read a device logic type chosen at runtime.", "读取运行期决定的 logic type。"},
 	"write":         {"write(dev, lt, v)", "Write a device logic type chosen at runtime.", "写入运行期决定的 logic type。"},
 	"readById":      {"readById(id, lt)", "Read a logic type from a device by ReferenceId (IC10 l with a ReferenceId operand).", "按 ReferenceId 读取 logic type（IC10 l，ReferenceId 作设备操作数）。"},
 	"writeById":     {"writeById(id, lt, v)", "Write a logic type to a device by ReferenceId (IC10 s with a ReferenceId operand).", "按 ReferenceId 写入 logic type（IC10 s，ReferenceId 作设备操作数）。"},
+	"readDev":       {"readDev(reg, lt)", "Read a logic type from a runtime-selected device port (IC10 l with drN).", "从运行期选择的设备端口读取 logic type（IC10 l + drN）。"},
+	"writeDev":      {"writeDev(reg, lt, v)", "Write a logic type to a runtime-selected device port (IC10 s with drN).", "向运行期选择的设备端口写入 logic type（IC10 s + drN）。"},
 	"readByIdSlot":  {"readByIdSlot(id, index, slt)", "Read a slot property from a device by ReferenceId (IC10 ls rN).", "按 ReferenceId 读取槽位属性（IC10 ls rN）。"},
 	"writeByIdSlot": {"writeByIdSlot(id, index, slt, v)", "Write a slot property to a device by ReferenceId (IC10 ss rN).", "按 ReferenceId 写入槽位属性（IC10 ss rN）。"},
 	"readDevSlot":   {"readDevSlot(reg, index, slt)", "Read a slot property from a runtime-selected device port (IC10 ls drN).", "从运行期选择的设备端口读取槽位属性（IC10 ls drN）。"},

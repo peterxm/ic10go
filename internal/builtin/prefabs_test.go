@@ -11,7 +11,8 @@ import (
 // what the other contributed, and that merge reads the file it is about to
 // overwrite, so running either tool with a fresh output path silently drops the
 // other's contribution: regenerating the titles into an empty directory loses the
-// 121 exporter-only names (measured against the 0.2.6428.27798 localization).
+// 121 exporter-only names (measured against the 0.2.6428.27798 localization;
+// the exporter/localization counts can drift across game updates).
 // These anchors are the guard for that.
 func TestPrefabsKeepExporterOnlyNames(t *testing.T) {
 	for _, name := range []string{

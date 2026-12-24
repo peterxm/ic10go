@@ -24,12 +24,12 @@ func writePack(t *testing.T, prefabs, devices string) string {
 	return dir
 }
 
-const testDevices = `{"formatVersion":1,"gameVersion":"0.2.6428.27798","deviceCount":1,"devices":[
+const testDevices = `{"formatVersion":1,"gameVersion":"0.2.6437.27829","deviceCount":1,"devices":[
 {"prefabName":"Text_K","prefabHash":1448182275,"displayName":"Letter K","slotCount":0,
  "properties":[{"name":"On","logicType":28,"read":true,"write":true}],"slotProperties":[]}]}`
 
 func TestCatalogPackAttribution(t *testing.T) {
-	dir := writePack(t, `{"formatVersion":1,"gameVersion":"0.2.6428.27798","prefabs":[
+	dir := writePack(t, `{"formatVersion":1,"gameVersion":"0.2.6437.27829","prefabs":[
 {"name":"Text_K","hash":1448182275,"displayName":"Letter K"},
 {"name":"ItemIronOre","hash":1,"displayName":"Iron Ore (from the pack)"}]}`, testDevices)
 	pack, err := LoadPack("LettersMod", dir)
@@ -104,7 +104,7 @@ func TestCatalogWarnsOnGameVersionMismatch(t *testing.T) {
 }
 
 func TestLoadPackSpecLabel(t *testing.T) {
-	dir := writePack(t, `{"formatVersion":1,"gameVersion":"0.2.6428.27798","prefabs":[
+	dir := writePack(t, `{"formatVersion":1,"gameVersion":"0.2.6437.27829","prefabs":[
 {"name":"Text_K","hash":1448182275,"displayName":"Letter K"}]}`, "")
 	p, err := LoadPackSpec("LettersMod=" + dir)
 	if err != nil {
@@ -126,7 +126,7 @@ func TestLoadPackSpecLabel(t *testing.T) {
 }
 
 func TestCatalogIsImmutable(t *testing.T) {
-	dir := writePack(t, `{"formatVersion":1,"gameVersion":"0.2.6428.27798","prefabs":[
+	dir := writePack(t, `{"formatVersion":1,"gameVersion":"0.2.6437.27829","prefabs":[
 {"name":"Text_K","hash":1448182275,"displayName":"Letter K"}]}`, "")
 	p, err := LoadPack("LettersMod", dir)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"ic10go/internal/tick"
+	"ic10go/internal/vm"
 	"ic10go/pkg/ic10"
 )
 
@@ -178,4 +179,66 @@ func TestFindInitIsDeterministic(t *testing.T) {
 			t.Fatalf("run %d differs from run 0:\n%s\n%s", i, first, b)
 		}
 	}
+}
+
+// TestJumpTableAdversarialGateStaysConservative uses a table-shaped sequence
+// whose `or` does not combine the sltz/sgt outputs, so bounds are unproven. The
+// analyzer must keep it indirect and report an upper bound >= the measured
+// worst-case tick cost.
+func TestJumpTableAdversarialGateStaysConservative(t *testing.T) {
+	const src = `l r2 d0 Setting
+sltz r1 r2
+sgt r0 r2 2
+or r0 r3 r4
+bnez r0 11
+add r2 r2 1
+jr r2
+j 10
+j 11
+j 12
+s d1 Setting 1
+yield
+j 0
+`
+	rep, err := tick.Analyze(src, tick.DefaultLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Indirect {
+		t.Fatalf("an adversarial gate that does not combine the sltz/sgt outputs must stay indirect:\n%s", rep)
+	}
+	worst := 0
+	for _, seg := range rep.Segments {
+		if seg.Cost > worst {
+			worst = seg.Cost
+		}
+	}
+	// Measure the actual worst instructions/tick with a preprogrammed input.
+	m := vm.New()
+	m.Set("d0", "Setting", 0)
+	if err := m.Load(src); err != nil {
+		t.Fatal(err)
+	}
+	counter := &lineCounter{}
+	m.Trace = counter
+	actual := 0
+	for i := 0; i < 8; i++ {
+		counter.n = 0
+		if err := m.RunTicks(1); err != nil {
+			t.Fatal(err)
+		}
+		if counter.n > actual {
+			actual = counter.n
+		}
+	}
+	if worst < actual {
+		t.Fatalf("static worst-case %d is below measured max %d instructions/tick:\n%s", worst, actual, rep)
+	}
+}
+
+type lineCounter struct{ n int }
+
+func (c *lineCounter) Write(p []byte) (int, error) {
+	c.n += strings.Count(string(p), "\n")
+	return len(p), nil
 }

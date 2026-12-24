@@ -98,6 +98,9 @@ type Machine struct {
 	Trace io.Writer
 	// OnWrite, when non-nil, is called for every device logic write.
 	OnWrite func(dev, logic string, v float64)
+	// OnSlotWrite, when non-nil, is called for every device slot write
+	// (ss / sbs); logic writes keep using OnWrite.
+	OnSlotWrite func(dev, logic string, slot int, v float64)
 	// OnRead, when non-nil, is called for every device read (l/ld/ls); a slot
 	// read reports the slot logic name.
 	OnRead func(dev, logic string)
@@ -196,6 +199,17 @@ func (m *Machine) Device(name string) *Device {
 			return d
 		}
 		if d, ok := m.world.nets[name]; ok {
+			return d
+		}
+		if m.world.isolateUnwired && strings.Contains(name, ":") {
+			if m.localDevices == nil {
+				m.localDevices = map[string]*Device{}
+			}
+			if d, ok := m.localDevices[name]; ok {
+				return d
+			}
+			d := newDevice(name)
+			m.localDevices[name] = d
 			return d
 		}
 		if d, ok := m.world.Devices[name]; ok {
@@ -398,15 +412,21 @@ func (m *Machine) RunTicks(ticks int) error {
 	return nil
 }
 
-// runTick runs one chip tick: up to TickLimit instructions, ending early at
-// yield/sleep. done reports that the program halted.
-func (m *Machine) runTick() (done bool, err error) {
-	limit := m.TickLimit
-	if limit <= 0 {
-		limit = DefaultTickLimit
+func (m *Machine) tickLimit() int {
+	if m.TickLimit > 0 {
+		return m.TickLimit
 	}
+	return DefaultTickLimit
+}
+
+// runTick runs one chip tick: up to TickLimit instructions, ending early at
+// yield/sleep. done reports that the program halted. Ticks advances exactly
+// once per completed tick, including a tick cut off by the instruction budget
+// without a yield.
+func (m *Machine) runTick() (done bool, err error) {
+	limit := m.tickLimit()
 	before := m.Ticks
-	for budget := limit; m.Ticks == before && budget > 0; budget-- {
+	for budget := limit; budget > 0; budget-- {
 		done, err = m.Step()
 		if err != nil {
 			return false, err
@@ -414,6 +434,12 @@ func (m *Machine) runTick() (done bool, err error) {
 		if done {
 			return true, nil
 		}
+		if m.Ticks != before {
+			return false, nil // yield/sleep already advanced Ticks
+		}
+	}
+	if m.Ticks == before {
+		m.Ticks++ // the budget ended the tick without a yield
 	}
 	return false, nil
 }
@@ -455,7 +481,16 @@ type World struct {
 	// nets maps a "dev:conn" access point to its shared network device, so
 	// access points wired together (Wire/WireBus) share channels.
 	nets map[string]*Device
+	// isolateUnwired makes access points ("d0:0", "db:1", ...) that are not in
+	// nets private to each chip instead of sharing one world device by name.
+	// Explicit --wire groups use this to override the default db:0 sharing.
+	isolateUnwired bool
 }
+
+// IsolateUnwiredAccessPoints puts unwired "dev:conn" access points on
+// per-chip devices. Explicit --wire groups turn this on before running so the
+// default all-chips db:0 sharing is replaced by the caller's wiring.
+func (w *World) IsolateUnwiredAccessPoints() { w.isolateUnwired = true }
 
 // NewWorld returns an empty world.
 func NewWorld() *World {
@@ -524,23 +559,60 @@ func (w *World) Run(maxTicks int) error {
 	return ErrStepLimit
 }
 
-// RunTicks advances every chip by up to `ticks` lockstep ticks, each tick
-// ending at yield/sleep or after the per-chip TickLimit instructions. It stops
-// early once every chip has halted.
+// RunTicks advances every chip by up to `ticks` lockstep ticks. Within one
+// tick the chips take turns executing one instruction each, in order, until
+// every chip has yielded/slept or exhausted its own TickLimit. It stops early
+// once every chip has halted.
 func (w *World) RunTicks(ticks int) error {
+	if len(w.Chips) == 0 {
+		return nil
+	}
+	halted := make([]bool, len(w.Chips))
 	for t := 0; t < ticks; t++ {
-		allDone := true
-		for _, m := range w.Chips {
-			done, err := m.runTick()
-			if err != nil {
-				return err
+		budget := make([]int, len(w.Chips))
+		active := make([]bool, len(w.Chips))
+		remaining := 0
+		for i, m := range w.Chips {
+			if halted[i] {
+				continue
 			}
-			if !done {
-				allDone = false
-			}
+			budget[i] = m.tickLimit()
+			active[i] = true
+			remaining++
 		}
-		if allDone {
+		if remaining == 0 {
 			return nil
+		}
+		for remaining > 0 {
+			for i, m := range w.Chips {
+				if !active[i] {
+					continue
+				}
+				before := m.Ticks
+				done, err := m.Step()
+				if err != nil {
+					return err
+				}
+				if done {
+					halted[i] = true
+					active[i] = false
+					remaining--
+					continue
+				}
+				if m.Ticks != before {
+					// yield/sleep ended this chip's tick (Ticks already bumped).
+					active[i] = false
+					remaining--
+					continue
+				}
+				budget[i]--
+				if budget[i] <= 0 {
+					// Budget ended the tick without a yield: count the tick once.
+					m.Ticks++
+					active[i] = false
+					remaining--
+				}
+			}
 		}
 	}
 	return nil
@@ -1058,7 +1130,11 @@ func (m *Machine) execOp(ins *Instr) error {
 			return err
 		}
 		slot, _ := m.num(a[1])
-		m.SetSlot(d.Name, int(slot), a[2], mustNum(m, a[3]))
+		v := mustNum(m, a[3])
+		m.SetSlot(d.Name, int(slot), a[2], v)
+		if m.OnSlotWrite != nil {
+			m.OnSlotWrite(d.Name, a[2], int(slot), v)
+		}
 		return nil
 	case "lb", "lbn", "lbs", "lbns":
 		return m.batchLoad(ins.Op, a)
@@ -1702,6 +1778,9 @@ func (m *Machine) batchStore(op string, a []string) error {
 				d.Slots[int(slot)] = map[string]float64{}
 			}
 			d.Slots[int(slot)][logic] = value
+			if m.OnSlotWrite != nil {
+				m.OnSlotWrite(d.Name, logic, int(slot), value)
+			}
 		} else {
 			d.Values[logic] = value
 			if m.OnWrite != nil {

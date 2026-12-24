@@ -24,7 +24,7 @@
 | 跨文件符号 | `Ctrl+T` 搜索**工作区内所有 `.icg`**（含未打开）的函数 / 常量 / 变量 |
 | 参数提示 | 函数调用时显示签名，高亮当前参数 |
 | 快速修复 | 未知 logic/slot type 与枚举成员的"你是不是想写…"（标为 preferred）；找不到的 `import` 一键**创建该文件**；缺 `main` 一键补上 |
-| 类型提示 | 变量声明后显示 inlay hint 类型（`: num` / `: bool` / `: device` / `: data`） |
+| 类型提示 | 变量声明后显示 inlay hint 类型（`: num` / `: bool` / `: device` / `: str` / `: data`，含 `data` 表；预算提示跟随界面语言） |
 | 颜色 | `Color.Red` 等枚举成员显示颜色色块，点选可换色 |
 | 代码透镜 | 每个函数上方显示 **Compile to IC10** |
 | 文档链接 | 函数调用与 `data` 表引用可点击跳到声明行；`import "…"` 的路径可点击打开目标文件；`hash("…")` / `HASH("…")` / 数字预制体 hash 可点击打开社区 Wiki（只限游戏自带预制体；第三方 mod 加的预制体没有 wiki 页，不生成链接） |
@@ -32,9 +32,9 @@
 | 栈边界 | 用户栈上限默认固定为 `icg.userStack`（默认 128），用户槽位越界编译报错；开启 `icg.dynamicStack` 后按编译器实际数据段/溢出占用动态确定上限 |
 | 栈私有 | 单芯片默认 `// icg: private-stack`：允许把常量用户栈槽提升为寄存器、消除成对 `push`/`pop`，让 runtime 更短；多芯片默认 `// icg: shared-stack`（保守）。文件里写 pragma 可覆盖 |
 | 格式化 | `Shift+Alt+F`；`[icg]` 默认**保存时格式化**（可在设置中关闭）；`.ic`/`.ic10` 重排空白并对齐指令列 |
-| 数据段 | 命令 **“IC10 Go: 编译为 IC10”** 会自动识别 `data` 表：把一次性「安装代码」复制到剪贴板、并在旁边打开运行代码；`data` 表 / `switch ... table` 有语法高亮与补全。编译器还会把序言里的一次性设置写入（`Mode`/`On`/常量 `Setting`）自动外提到同一份安装代码：**超 128 行时**用来塞进预算，**本来就有 `data` 表时**顺带复用、让 runtime 更小。安装代码超过 128 行时自动拆成多块，扩展会逐块复制并提示继续 |
+| 数据段 | 命令 **“IC10 Go: 编译为 IC10”** 会自动识别 `data` 表：把一次性「安装代码」复制到剪贴板、并在旁边打开运行代码；`data` 表 / `switch ... table` 有语法高亮与补全。编译器还会把序言里的一次性设置写入（`Mode`/`On`/常量 `Setting`）自动外提到同一份安装代码：**超 128 行时**用来塞进预算，**本来就有 `data` 表时**顺带复用、让 runtime 更小。安装代码超过 128 行时自动拆成多块，扩展会逐块复制并提示继续。开启 `icg.extractSetup` 时还会把循环里每轮无条件重复的常量写也外提到 loader（会改变设备写次数，详见 `docs/plugin-api.md`） |
 | 多芯片 | 一个 `.icg` 用 `chip 名字 { ... }` 声明多块芯片（各自 128 行预算 / loader），用 `bus 名字 { 槽位 }` + `use 名字 on dev:conn`（默认访问点）或 `Bus.槽位[dev][conn]`（内联覆盖）声明通道；`chip`/`bus`/`use` 有语法高亮、语义高亮与片段；`Bus.` 补全槽位、悬停显示通道号。「编译为 IC10」多芯片时弹出芯片选择，再预览/复制该芯片的运行代码与安装代码；状态栏显示芯片数与各芯片预算的较大值 |
-| 片段 | `main`、`hyst`、`pid`（软件 PID）、`piddev`（硬件 PID 控制器配置）、`batchread`、`batchwrite`、`readlt`、`writelt`、`readdev`、`writedev`、`readbyid`、`writebyid`、`readdevslot`、`stackread`、`stackwrite`、`sorterfilter`、`printerexec`、`data`、`datagen`（编译期表推导）、`import`、`func2`（多返回值）、`multi`（多重赋值）、`constfn`（编译期常量函数）、`ternary`/`?:`（三目）、`str`（显示字符串）、`strcat`（编译期字符串拼接）、`hash`（预制体哈希）、`switchtable`、`chip`（多芯片）、`bus`（命名通道）、`func`、`const`、`slotread` 等 |
+| 片段 | `main`、`hyst`、`pid`（软件 PID）、`piddev`（硬件 PID 控制器配置）、`batchread`、`batchwrite`、`readlt`、`writelt`、`readdev`、`writedev`、`readbyid`、`writebyid`、`readdevslot`、`stackread`、`stackwrite`、`sorterfilter`、`printerexec`、`use`（多芯片通道绑定）、`data`、`datagen`（编译期表推导）、`import`、`func2`（多返回值）、`multi`（多重赋值）、`constfn`（编译期常量函数）、`ternary`/`?:`（三目）、`str`（显示字符串）、`strcat`（编译期字符串拼接）、`hash`（预制体哈希）、`switchtable`、`chip`（多芯片）、`bus`（命名通道）、`func`、`const`、`slotread` 等 |
 | 新语法 | `import "路径"` **跟随导入**：被导入文件的函数/常量在诊断、补全、跳转里解析；多返回值 `func f() (num, num)` + `x, y := f()`；`data T = [expr for i in lo..hi]` 编译期表推导；`const K = helper(3)` 纯函数折叠、`hash("a" + "b")` 编译期字符串——均有高亮、语义高亮、诊断与片段 |
 | 导入补全 | 在 `import "` 后补全当前目录与子目录的 `.icg` 文件；改动磁盘上任意 `.icg` 会重新分析打开的文档，因此编辑被导入文件会刷新导入它的文件；被导入文件里的错误会标在**该文件**上（而不是导入它的文件），`import` 路径可悬停查看解析到的文件、可点击打开 |
 
@@ -83,9 +83,9 @@ go build -o ic10c ./cmd/ic10c
 扩展按以下顺序查找 `ic10c`（找到即用）：
 
 1. 设置 `icg.serverPath`（绝对路径）
-2. 工作区文件夹及其**各级父目录**里的 `ic10c`
-3. 当前文件所在目录及其**各级父目录**里的 `ic10c`
-4. `$GOPATH/bin`、`~/go/bin`、`~/bin`、`/usr/local/bin`
+2. 工作区文件夹及其**各级父目录**（一直走到文件系统根目录）里的 `ic10c`
+3. 当前文件所在目录及其**各级父目录**（一直走到文件系统根目录）里的 `ic10c`
+4. `$GOPATH/bin`、`~/go/bin`、`~/.local/bin`、`~/bin`、`/usr/local/bin`
 5. 系统 `PATH`
 
 最省事（任选其一）：用 VSCode 打开本仓库并在根目录构建 `ic10c`；或把它放进 `PATH`：
@@ -137,6 +137,7 @@ func main() {
 | `IC10 Go: Toggle Live Updates` | 开关实时更新（约 250ms 一次） |
 | `IC10 Go: Run Testbench Scenario` | 选择场景 JSON 运行 `ic10c testbench run`，以 ✓/✗ 表格展示结果（`Ctrl+Alt+T`） |
 | `IC10 Go: Open Chip State Panel` | 打开「IC10 芯片状态」Webview 面板 |
+| `IC10 Go: More Testbench Actions` | 打开测试台操作菜单（标题栏 `…`）：连接/重连、上传/下载、暂停/步进、检查面板、定位/服务器操作等分组 QuickPick |
 | `IC10 Go: Pause / Resume Game` | 暂停 / 恢复游戏（走游戏自身暂停流程，恢复后输入正常） |
 | `IC10 Go: Step One Tick` | 暂停游戏并推进选中芯片 **1 tick**（128 条指令），便于单步调试 |
 | `IC10 Go: Run Ticks` | 暂停游戏并推进 `icg.bench.runTicks`（默认 10）个 tick |
@@ -155,19 +156,17 @@ func main() {
 需要游戏内运行 `ic10go-testbench` mod（安装见 [`tools/ingame-testbench/README.md`](../../tools/ingame-testbench/README.md)，协议见 [`docs/ingame-testbench.md`](../../docs/ingame-testbench.md)）。连接后：
 
 - 状态栏左侧出现 `$(circuit-board) IC10: <芯片名>`；点击打开「IC10 芯片状态」面板。
-- 侧边栏 **IC10** 活动视图列出连接状态与**全部 host**（按名字**降序**排列，并分「**有芯片·有代码 / 有芯片·无代码 / 无芯片**」三组，后两组默认折叠；点击可切换选中）；选中项下是 **寄存器 / 栈 / 设备** 三个分组（**默认折叠**，按需展开），设备列出 `db`+`d0..d5` 全部端口（空端口灰显）并带绑定标签。
+- 侧边栏 **IC10** 活动视图列出连接状态与**全部 host**（按名字**降序**排列，并分「**有芯片·有代码 / 有芯片·无代码 / 无芯片**」三组，后两组默认折叠；点击可切换选中）；选中项下是 **变量 / 寄存器 / 栈 / 设备** 分组（**默认折叠**，按需展开；「变量」组只在当前 PC 源码行有可监视变量时出现），设备列出 `db`+`d0..d5` 全部端口（空端口灰显）并带绑定标签。
 - 悬停 host 显示 **世界坐标**（`x, y, z` + `yaw`）与程序指纹 `fp`（源码短哈希，**重启不变**）；配合 `ic10c testbench locate --program FILE` 可查出“跑这份程序的芯片在哪”（mod ≥ 0.2.0）。**未通电**的 host 会标「未通电」——它的程序读出来是空的，不是拉取失败。
 - 右键 host → **Track in Game**：游戏内 HUD 会用罗盘箭头指向这块 host，并显示你的坐标与距离（mod ≥ 0.3.0；`F8` 开关 HUD、`F9` 清目标）。
-- 标题栏 **Track a Player**（👤）：列出玩家（**在线/离线**标记，按到你的距离，标出自己）→ 选中**在线**玩家后 HUD 罗盘**实时**指向他（离线玩家不可追踪）。
-- 标题栏 **Find Hosts by Position**（🔍）：输入 `X Y Z`（可选半径），按坐标找 host——**精确**匹配忽略小数（四舍五入），**大致**位置列出半径内的 host 并按距离排序；选中即切到该芯片。
-- 标题栏 **Only Hosts Near Me (±4)**（漏斗）：只显示你坐标 **±4 格**内的 host；再点一次（实心漏斗 **Show All Hosts**）恢复全部。
+- 标题栏 `…` **More Testbench Actions** 菜单（分组 QuickPick）：连接/重连、刷新、载入存档、上传/下载、运行场景、暂停/步进/Run/Reset、打开各面板、导出栈、Track a Player（👤，列出在线/离线玩家，选在线玩家后 HUD 罗盘实时指向）、Find Hosts by Position（🔍，`X Y Z` 精确或半径内大致匹配）、Only Hosts Near Me（漏斗，只显示 ±4 格内的 host，再点显示全部）、Sort Server List、Ping Server List 等都在这里；连接节点本身点击也可打开连接菜单。
 - 编辑器标题栏 `$(cloud-upload)` 一键上传当前 `.icg`、`$(cloud-download)` 从芯片下载源码回编辑器；`$(beaker)` 运行测试台场景。
-- **Chip State** 面板：顶栏 `Pause | Step | Run | Reset | Watch | Refresh`（`Run` 显示当前 `icg.bench.runTicks`）与**过滤框**（按端口 / 设备名 / 逻辑名筛选设备）；寄存器网格、**可折叠**的全量栈（512 槽）、每个设备一张**可折叠卡片**（带绑定标签与只读 `probe`，如喷气背包的 `JetPackActivate`/`PropulsionActive`，卡片里的 logic 行**可点击改值**、`⚡` 脉冲）；值变化时短暂高亮。`PrefabHash` / `NameHash` / `OccupantHash` 等哈希值旁会标出对应的预制体名（点击即可复制 `hash("Name")`）。全部使用 VS Code 主题变量，浅色 / 深色都好看。
+- **Chip State** 面板：顶栏 `Pause | Step | Ins | Run | Reset | Watch | Refresh`（`Ins` 单步一条指令，`Run` 显示当前 `icg.bench.runTicks`）与**过滤框**（按端口 / ReferenceId / 设备名 / 预制体 / 逻辑名筛选）；主体分 **Overview / Devices / Network** 三个标签页：Overview 显示当前行的变量监视、寄存器网格、**可折叠**的全量栈（512 槽）；Devices 显示已接线端口设备；Network 显示数据网络（`lb`/`lbn`）设备并按名字排序。每个设备一张**可折叠卡片**（带绑定标签、通道、槽位、只读 `probe` 等；卡片里的 logic 行**可点击改值**、`⚡` 脉冲）；**逻辑值变化时短暂高亮**。`PrefabHash` / `NameHash` / `OccupantHash` 等哈希值旁会标出对应的预制体名（点击即可复制 `hash("Name")`）。全部使用 VS Code 主题变量，浅色 / 深色都好看。
 - 树的逻辑行支持 **设置值** 与 **⚡Pulse**（写 0→1，触发瞬态逻辑）；`PrefabHash` 等哈希值同样标出预制体名。
 - 上传后（`icg.bench.highlightLine` 默认开）会用编译产物的 `lineMap` 在 `.icg` 编辑器里高亮芯片当前执行的行（按指令近似，见 [`docs/plugin-api.md`](../../docs/plugin-api.md)）；`Step` / `Run` 后可看到它移动。
 - **多芯片对比**（`icg.bench.compare`）：一个 Webview 把所有芯片并排列出（行号 / `program.lines` / 寄存器 / `sp` / 设备 logic / 报错），变化的寄存器会高亮，可勾选「只看差异」、点列头选中该芯片；`Live` 可定时刷新——多芯片通过 `bus` 通信时一起看最方便。
 - **状态记忆**：上次选中的芯片与「实时更新」开关存在工作区状态里，重载窗口后自动选回同一块芯片并恢复实时更新。
-- **导出栈数据**（`icg.bench.exportStack`）：把芯片的持久栈按 **loader 形式**（`put db <槽> <值>`；`--data-access stack` 时用 `poke`）导出成每段 ≤128 行的可直接粘贴代码，可选「数据段 / `0..sp` / 非零 / 全部」；每段开一个新编辑器、首段进剪贴板——方便把已初始化的栈数据搬到别的芯片或存下来。
+- **导出栈数据**（`icg.bench.exportStack`）：把芯片的持久栈按 **loader 形式**（`put db <槽> <值>`；`--data-access stack` 时用 `poke`）导出成每段 ≤128 行的可直接粘贴代码，可选「数据段 / `0..sp` / 非零 / 全部」；每段开一个新编辑器、首段进剪贴板——方便把已初始化的栈数据搬到别的芯片或存下来。多芯片上传后会保留结果里的 `data.access`/`data.layout`，导出时沿用对应芯片的 loader 设置。
 - `autoload`（见 mod 配置）可让游戏启动后自动进入指定测试存档，无需手动点。
 - 运行场景的结果以表格展示，每个 case 一行 ✓ / ✗ 与期望 / 实际值。
 
@@ -186,6 +185,7 @@ func main() {
 | `icg.autoTable` | `false` | 编译时加 `--auto-table`：自动表化符合条件的常量 `switch`（需先跑安装代码） |
 | `icg.jumpTable` | `false` | 编译时加 `--jump-table`：把稠密整数 `switch` 降为计算跳转表 |
 | `icg.relJump` | `false` | 编译时加 `--rel-jump`：生成相对跳转（`jr` / `br*`）以省字节（需真机验证） |
+| `icg.legacyById` | `false` | 编译时加 `--legacy-by-id`：`readById`/`writeById` 发已弃用的 `ld`/`sd`（仅老版本游戏；默认发 `l`/`s` + ReferenceId） |
 | `icg.fast` | `false` | 编译时加 `--fast`：优先速度而非体积（展开更多循环） |
 | `icg.unsafe` | `false` | 编译时加 `--unsafe`：跳过数据段运行时校验以进一步压缩代码 |
 | `icg.dataLayout` | `top` | 数据段位置 `--data-layout`：`top`（默认）或 `middle` |
@@ -197,7 +197,7 @@ func main() {
 | `icg.userStack` | `128` | 固定的用户栈大小；用户使用达到或超过它的槽位会在编译时报错 |
 | `icg.redundantDeviceWrites` | `false` | 删除重复的同值常量设备写（省行，但改变可观测写序列） |
 | `icg.mergeRenamedTails` | `false` | 在可证明安全时额外合并寄存器分配不同但结构相同的尾块（实验性） |
-| `icg.extractSetup` | `false` | 把序言里的一次性常量设备写外提到一次性 loader（runtime 更短；上传时会自动先跑 loader） |
+| `icg.extractSetup` | `false` | 把常量设备写外提到一次性 loader（`--extract-setup`）：序言里的写在 runtime 超行数上限或本身需要 data loader 时已自动外提；此项还会外提**循环里每轮无条件重复**的常量写。会改变设备写次数，对每次写都有反应的设备（如弹簧按钮/杆）可能改变行为；条件分支里的写、还有别的写者的设备、以及循环里读到的设备不会被外提（见 `docs/plugin-api.md`） |
 | `icg.libDirs` | `[]` | 额外的 `import` 搜索目录（在导入文件所在目录之后查找）；相对路径以第一个工作区目录为基准。同时作用于语言服务器与编译/运行 |
 | `icg.modPacks` | `[]` | 游戏内导出的 mod 数据：`prefabs.json`/`devices.json`、包含它们的目录，或 `标签=路径`。只有游戏表里没有的名字才算 mod 数据（自动打上来源），补全会列出它们，`hash("…")`/hover/数字反查都能用，但**不生成社区 wiki 链接**。相对路径以第一个工作区目录为基准。改设置会重启语言服务器 |
 | `icg.trace.server` | `off` | 设为 `messages` 时在 `IC10 Go` 输出通道记录与语言服务器之间的消息 |
@@ -211,6 +211,8 @@ func main() {
 | `icg.bench.watchOnOpen` | `false` | 打开 Chip State 面板时自动开启实时更新 |
 | `icg.bench.runTicks` | `10` | `Run Ticks` / 面板 `Run` 按钮推进的 tick 数（每 tick 128 条指令） |
 | `icg.bench.highlightLine` | `true` | 上传后用 `lineMap` 在 `.icg` 里高亮芯片当前执行行（按指令近似） |
+
+> 编译/运行设置会转发给语言服务器（`initializationOptions`），并作用于编译、运行、上传与测试台；改动任一编译相关设置会自动重启语言服务器，保证编辑器诊断与编译/上传一致。`ic10c tick` / `graph` 命令只接受部分构建参数（`dataLayout`/`unsafe`/`autoTable` 等，其余栈/提取/上限参数经 `IC10C_*` 环境变量传递），`run` 接受 `--stable-ins`/`--extract-setup`/步数与上限等其支持的子集。
 
 ## 七、文件类型
 
@@ -258,4 +260,4 @@ code --install-extension icg-<版本>.vsix
 ~/.vscode/extensions/ic10go.icg-<版本>/
 ```
 
-目录需包含 `package.json`、`package.nls.json`、`package.nls.zh-cn.json`、`extension.js`、`language-configuration.json`、`syntaxes/`、`snippets/`，然后重启 VSCode。
+建议直接复制整个 `editors/vscode/` 目录；至少需包含 `package.json`、`package.nls.json`、`package.nls.zh-cn.json`、`extension.js`、`bench.js`、`language-configuration.json`、`language-configuration-ic10.json`、`syntaxes/`、`snippets/`、`resources/`，然后重启 VSCode。

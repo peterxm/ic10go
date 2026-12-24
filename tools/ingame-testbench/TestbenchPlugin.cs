@@ -9,9 +9,12 @@
 //   * step the chip deterministically while the world is paused,
 //   * read back registers, stack, program counter and device values.
 //
-// It uses one Harmony patch (WriteTrace): a prefix on ILogicable.SetLogicValue
-// that records device writes, so a script's write-only logic (Setting/Color/
-// Mode) can be compared between the original and a recompiled program.
+// It uses one Harmony patch class (WriteTrace): a prefix/postfix pair on
+// ILogicable.SetLogicValue that records device writes -- including writes made
+// by an IC10 program's executed instructions, verified in game -- so a script's
+// write-only logic (Setting/Color/Mode) can be compared between the original
+// and a recompiled program. Nested override -> base calls are deduplicated so
+// each logical write is recorded once.
 // Everything else goes through the game's public API
 // (ProgrammableChip.Execute / ReadMemory / SetSourceCode, ILogicable.SetLogicValue,
 // CircuitHolders.AllCircuitHolders), with reflection only for the chip's private
@@ -39,11 +42,18 @@ namespace Ic10Go.Testbench
     {
         public const string ModId = "ic10go-testbench";
         public const string ModName = "ic10go testbench";
-        public const string ModVersion = "0.5.13";
+        public const string ModVersion = "0.5.14";
 
         private static bool _initialized;
 
+        private sealed class DeferredAction
+        {
+            public float Due;
+            public Action Run;
+        }
+
         private readonly Queue<Action> _main = new Queue<Action>();
+        private readonly List<DeferredAction> _deferred = new List<DeferredAction>();
         private BenchServer _server;
         private TestbenchConfig _config;
         private float _watchNext;
@@ -99,6 +109,46 @@ namespace Ic10Go.Testbench
             return BenchCommands.Execute(cmd, args, this);
         }
 
+        /// <summary>
+        /// Main-thread dispatch with a completion callback. Commands that can
+        /// finish synchronously call back immediately; client-mode `push` waits
+        /// for the host through RunAfter so the Unity main thread is never
+        /// blocked by Thread.Sleep.
+        /// </summary>
+        public void Dispatch(string cmd, JObject args, Action<JObject, Exception> complete)
+        {
+            try
+            {
+                if (BenchCommands.TryDispatchAsync(cmd, args, this, complete)) return;
+                complete(BenchCommands.Execute(cmd, args, this), null);
+            }
+            catch (BenchError e)
+            {
+                complete(null, e);
+            }
+            catch (Exception e)
+            {
+                Debug.LogError("[" + ModId + "] " + cmd + " threw: " + e);
+                complete(null, new BenchError("internal", e.Message));
+            }
+        }
+
+        /// <summary>
+        /// Schedules an action on the Unity main thread after `seconds` of
+        /// realtime, without blocking Update. Used by deferred client push.
+        /// </summary>
+        public void RunAfter(float seconds, Action action)
+        {
+            lock (_main)
+            {
+                _deferred.Add(new DeferredAction
+                {
+                    Due = Time.realtimeSinceStartup + seconds,
+                    Run = action,
+                });
+            }
+        }
+
         internal void SetPausedByUs(bool value) => _pausedByUs = value;
 
         internal bool PausedByUs => _pausedByUs;
@@ -116,6 +166,29 @@ namespace Ic10Go.Testbench
                 }
                 try { next(); }
                 catch (Exception ex) { Debug.LogError("[" + ModId + "] main-thread action failed: " + ex); }
+            }
+
+            // Deferred command continuations (client-mode push waits for the
+            // host while the game keeps ticking normally).
+            while (true)
+            {
+                Action due = null;
+                lock (_main)
+                {
+                    float now = Time.realtimeSinceStartup;
+                    for (int i = 0; i < _deferred.Count; i++)
+                    {
+                        if (_deferred[i].Due <= now)
+                        {
+                            due = _deferred[i].Run;
+                            _deferred.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+                if (due == null) break;
+                try { due(); }
+                catch (Exception ex) { Debug.LogError("[" + ModId + "] deferred action failed: " + ex); }
             }
 
             // HUD keys (process-local; see Hud.cs): F8 toggles, F9 clears target.
@@ -150,8 +223,10 @@ namespace Ic10Go.Testbench
                     }
                     else if (gs == "None")
                     {
-                        bool menuUp = scene == "Base" || (Time.realtimeSinceStartup > 180f && scene != "" && scene != "Splash");
-                        if (menuUp)
+                        // Same guard as world.load/LoadSave, so autoload and
+                        // explicit loads can never race the world transition.
+                        string blocked = GameApi.LoadSaveRejection();
+                        if (blocked == null)
                         {
                             _autoloadDone = true;
                             Debug.Log("[" + ModId + "] autoload (scene=" + scene + " t=" + Time.realtimeSinceStartup.ToString("0") + "): " + _config.Autoload);
@@ -160,7 +235,7 @@ namespace Ic10Go.Testbench
                         }
                         else
                         {
-                            Debug.Log("[" + ModId + "] autoload waiting (scene=" + scene + " t=" + Time.realtimeSinceStartup.ToString("0") + ")");
+                            Debug.Log("[" + ModId + "] autoload waiting (" + blocked + ", t=" + Time.realtimeSinceStartup.ToString("0") + ")");
                             _autoloadNext = Time.realtimeSinceStartup + 5f;
                         }
                     }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"ic10go/internal/ast"
 	"ic10go/internal/builtin"
@@ -142,6 +143,13 @@ func Lower(info *sema.Info, diags *diag.Bag, opts Options) *ir.Function {
 	}
 	scope := map[string]ir.Value{}
 	for name, v := range info.Consts {
+		if _, deferred := info.ConstExprs[name]; deferred {
+			continue // lowered from the original expression on each use
+		}
+		if math.IsNaN(v) {
+			scope[name] = &ir.Const{V: math.NaN(), Special: "nan"}
+			continue
+		}
 		scope[name] = &ir.Const{V: v}
 	}
 	for name, raw := range info.RawConsts {
@@ -401,6 +409,11 @@ type lowerer struct {
 	userStackUses []ir.UserStackUse
 	// tmpSeq names compiler-generated locals used to snapshot LHS subexpressions.
 	tmpSeq int
+	// suppressNaN suppresses constant-math warnings while lowering a top-level
+	// NaN constant expression: sema already warned at its declaration.
+	suppressNaN int
+	// constExprStack guards against cycles while lowering ConstExprs.
+	constExprStack map[string]bool
 }
 
 func (l *lowerer) freshTemp() string {
@@ -813,6 +826,12 @@ func (l *lowerer) lowerDecl(d ast.Decl) {
 			l.diags.Errorf(d.Value.Pos(), "constant %q is not a compile-time expression", d.Name.Name)
 			return
 		}
+		if math.IsNaN(v) {
+			// Keep a computed NaN as a runtime instruction (a bare nan literal
+			// halts the chip); lowerExpr also warns for it.
+			l.bind(d.Name.Name, l.lowerExpr(d.Value))
+			return
+		}
 		l.bind(d.Name.Name, &ir.Const{V: v})
 	case *ast.VarDecl:
 		r := l.b.NewReg(d.Name.Name)
@@ -1116,6 +1135,9 @@ func (l *lowerer) storeTo(target ast.Expr, val ir.Value) {
 			return
 		}
 		if bus, slot, dev, ch, ok := l.busSlotAccess(t); ok {
+			if dev == "" {
+				return
+			}
 			l.b.Emit(&ir.Store{Dev: dev, Logic: "Channel" + itoa(float64(ch)), Src: val})
 			if l.opts.RecordBus != nil {
 				l.opts.RecordBus(bus, slot, dev, true)
@@ -1442,7 +1464,7 @@ func (l *lowerer) lowerRange(s *ast.RangeStmt) {
 	// A constant bound keeps the constant expression so loop unrolling still
 	// recognises it. A runtime bound is snapshotted once, before the loop, so
 	// mutating it in the body cannot change the iteration count.
-	if v, ok := sema.Eval(bound, l.constEnv()); ok {
+	if v, ok := sema.Eval(bound, l.constEnv()); ok && !math.IsNaN(v) {
 		bound = &ast.NumberLit{NodeBase: base, Value: v}
 	} else {
 		boundVal := l.lowerExpr(bound)
@@ -1786,6 +1808,21 @@ func (l *lowerer) lowerExpr(e ast.Expr) ir.Value {
 		if v, ok := l.lookup(e.Name); ok {
 			return v
 		}
+		// A top-level constant that evaluated to NaN is kept as its original
+		// expression so it lowers to runtime math rather than a bare `nan`.
+		if expr, ok := l.info.ConstExprs[e.Name]; ok {
+			if l.constExprStack == nil {
+				l.constExprStack = map[string]bool{}
+			}
+			if !l.constExprStack[e.Name] {
+				l.constExprStack[e.Name] = true
+				l.suppressNaN++
+				v := l.lowerExpr(expr)
+				l.suppressNaN--
+				delete(l.constExprStack, e.Name)
+				return v
+			}
+		}
 		// Bare game enum constants such as the sorter CONDOP names
 		// (Equals / Greater / Less / NotEquals). User names shadow them.
 		if v, ok := builtin.EnumConstants[e.Name]; ok {
@@ -1852,6 +1889,9 @@ func (l *lowerer) lowerExpr(e ast.Expr) ir.Value {
 			return r
 		}
 		if bus, slot, dev, ch, ok := l.busSlotAccess(e); ok {
+			if dev == "" {
+				return &ir.Const{V: 0}
+			}
 			r := l.b.NewReg(slot)
 			l.b.Emit(&ir.Load{Dst: r, Dev: dev, Logic: "Channel" + itoa(float64(ch))})
 			if l.opts.RecordBus != nil {
@@ -2033,8 +2073,10 @@ func (l *lowerer) lowerBinary(e *ast.BinaryExpr) ir.Value {
 
 	if ca, ok := a.(*ir.Const); ok {
 		if cb, ok := b.(*ir.Const); ok {
-			if msg := constBinWarn(e.Op, ca, cb); msg != "" {
-				l.diags.Warnf(e.Pos(), "%s", msg)
+			if l.suppressNaN == 0 {
+				if msg := constBinWarn(e.Op, ca, cb); msg != "" {
+					l.diags.Warnf(e.Pos(), "%s", msg)
+				}
 			}
 			if cond, ok := condOf(e.Op); ok {
 				if f, ok := foldCmp(cond, ca, cb); ok {
@@ -2422,7 +2464,7 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 			l.diags.Errorf(call.Args[0].Pos(), "read expects a device as its first argument")
 			return &ir.Const{V: 0}
 		}
-		logic := l.dynamicLogic(call.Args[1])
+		logic := l.deviceLogic(call.Args[1])
 		r := l.b.NewReg("read")
 		l.b.Emit(&ir.LoadDyn{Dst: r, Dev: dev, Logic: logic})
 		return r
@@ -2437,7 +2479,7 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 			l.diags.Errorf(call.Args[0].Pos(), "write expects a device as its first argument")
 			return &ir.Const{V: 0}
 		}
-		logic := l.dynamicLogic(call.Args[1])
+		logic := l.deviceLogic(call.Args[1])
 		src := l.lowerExpr(call.Args[2])
 		l.b.Emit(&ir.StoreDyn{Dev: dev, Logic: logic, Src: src})
 		return &ir.Const{V: 0}
@@ -2736,7 +2778,7 @@ func (l *lowerer) lowerCallExpr(e ast.Expr, needResult bool) ir.Value {
 			}
 			consts = append(consts, c)
 		}
-		if allConst {
+		if allConst && l.suppressNaN == 0 {
 			if msg := constBuiltinWarn(id.Name, consts); msg != "" {
 				l.diags.Warnf(call.Pos(), "%s", msg)
 			}
@@ -2781,30 +2823,49 @@ func (l *lowerer) packBits(base float64, fields ...packField) ir.Value {
 	return acc
 }
 
-// packArg lowers a stack-instruction field and, when it is a compile-time
-// constant, checks that it fits in the field's bit width, so e.g. a quantity
-// that would overflow into the next field is reported instead of silently
-// packed.
+// packArg lowers an unsigned stack-instruction field and, when it is a
+// compile-time constant, checks that it fits in the field's bit width, so e.g.
+// a quantity that would overflow into the next field is reported instead of
+// silently packed. Negative constants are rejected for unsigned fields.
 func (l *lowerer) packArg(e ast.Expr, bits int, what string) ir.Value {
+	return l.packField(e, bits, what, false)
+}
+
+// packSignedArg is packArg for a signed field (prefab/reagent hashes); negative
+// constants are accepted down to the signed minimum and rejected above the
+// signed maximum.
+func (l *lowerer) packSignedArg(e ast.Expr, bits int, what string) ir.Value {
+	return l.packField(e, bits, what, true)
+}
+
+func (l *lowerer) packField(e ast.Expr, bits int, what string, signed bool) ir.Value {
 	v := l.lowerExpr(e)
 	if c, ok := v.(*ir.Const); ok && c.Raw == "" && c.Special == "" {
-		if !fitsBits(c.V, bits) {
-			l.diags.Errorf(e.Pos(), "%s %v does not fit in %d bits", what, c.V, bits)
+		ok := fitsBits(c.V, bits, signed)
+		kind := "unsigned"
+		if signed {
+			kind = "signed"
+		}
+		if !ok {
+			l.diags.Errorf(e.Pos(), "%s %v does not fit in %d-bit %s field", what, c.V, bits, kind)
 		}
 	}
 	return v
 }
 
-// fitsBits reports whether v fits in `bits` bits, accepting either a signed or
-// an unsigned representation (a 32-bit prefab hash may be negative or up to
-// 2^32-1).
-func fitsBits(v float64, bits int) bool {
+// fitsBits reports whether v is an integer in the range of a `bits`-wide
+// signed or unsigned field.
+func fitsBits(v float64, bits int, signed bool) bool {
 	if v != math.Trunc(v) {
 		return false
 	}
-	lo := -math.Pow(2, float64(bits-1))
+	if signed {
+		lo := -math.Pow(2, float64(bits-1))
+		hi := math.Pow(2, float64(bits-1)) - 1
+		return v >= lo && v <= hi
+	}
 	hi := math.Pow(2, float64(bits)) - 1
-	return v >= lo && v <= hi
+	return v >= 0 && v <= hi
 }
 
 // lowerSorterCall lowers the sorter.* stack-instruction builders.
@@ -2821,12 +2882,12 @@ func (l *lowerer) lowerSorterCall(call *ast.CallExpr, method string) ir.Value {
 		if !want(1) {
 			return &ir.Const{V: 0}
 		}
-		return l.packBits(1, packField{l.packArg(call.Args[0], 32, "prefab hash"), 8})
+		return l.packBits(1, packField{l.packSignedArg(call.Args[0], 32, "prefab hash"), 8})
 	case "filterPrefabHashNotEquals":
 		if !want(1) {
 			return &ir.Const{V: 0}
 		}
-		return l.packBits(2, packField{l.packArg(call.Args[0], 32, "prefab hash"), 8})
+		return l.packBits(2, packField{l.packSignedArg(call.Args[0], 32, "prefab hash"), 8})
 	case "filterSortingClass":
 		if !want(2) {
 			return &ir.Const{V: 0}
@@ -2890,7 +2951,7 @@ func (l *lowerer) lowerPrinterCall(call *ast.CallExpr, method string) ir.Value {
 		}
 		return l.packBits(2,
 			packField{l.packArg(call.Args[0], 8, "quantity"), 8},
-			packField{l.packArg(call.Args[1], 32, "prefab hash"), 16})
+			packField{l.packSignedArg(call.Args[1], 32, "prefab hash"), 16})
 	case "waitUntilNextValid":
 		return opOnly(3, 0)
 	case "jumpIfNextInvalid": // addresses 0..53: OP | stackAddress<<8
@@ -2912,7 +2973,7 @@ func (l *lowerer) lowerPrinterCall(call *ast.CallExpr, method string) ir.Value {
 		if !want(1) {
 			return &ir.Const{V: 0}
 		}
-		return l.packBits(7, packField{l.packArg(call.Args[0], 32, "reagent hash"), 8})
+		return l.packBits(7, packField{l.packSignedArg(call.Args[0], 32, "reagent hash"), 8})
 	case "ejectAllReagents":
 		return opOnly(8, 0)
 	case "missingRecipeReagent": // addresses 54..62: OP | quantityCeil<<8 | reagentHash<<16
@@ -3408,7 +3469,7 @@ func dataConst(s string, maxLineLen int) (ir.Value, bool) {
 	if maxLineLen > 0 {
 		maxLiteral = maxLineLen - dataFoldLineMargin
 	}
-	if len(s) > maxLiteral {
+	if utf8.RuneCountInString(s) > maxLiteral {
 		return nil, false
 	}
 	if v, err := strconv.ParseFloat(s, 64); err == nil {
@@ -3419,6 +3480,11 @@ func dataConst(s string, maxLineLen int) (ir.Value, bool) {
 
 func (l *lowerer) constEnv() map[string]float64 {
 	env := map[string]float64{}
+	if l.info != nil {
+		for name, v := range l.info.Consts {
+			env[name] = v
+		}
+	}
 	for _, scope := range l.scopes {
 		for name, v := range scope {
 			if c, ok := v.(*ir.Const); ok {
@@ -3638,13 +3704,20 @@ func (l *lowerer) checkChannelRange(t *ast.IndexExpr, conn, ch float64) bool {
 	if !ok {
 		return true // channelOf already confirmed the shape; defensive
 	}
+	return l.checkChannelValues(connIdx.Index.Pos(), conn, t.Index.Pos(), ch)
+}
+
+// checkChannelValues validates one connection/channel pair (both 0..7) at the
+// given source positions. It is shared by d.channel[conn][ch] and bus use/inline
+// access points.
+func (l *lowerer) checkChannelValues(connPos source.Pos, conn float64, chPos source.Pos, ch float64) bool {
 	valid := true
 	if conn != math.Trunc(conn) || conn < 0 || conn > 7 {
-		l.diags.Errorf(connIdx.Index.Pos(), "connection index %v out of range [0..7]", conn)
+		l.diags.Errorf(connPos, "connection index %v out of range [0..7]", conn)
 		valid = false
 	}
 	if ch != math.Trunc(ch) || ch < 0 || ch > 7 {
-		l.diags.Errorf(t.Index.Pos(), "channel index %v out of range [0..7]", ch)
+		l.diags.Errorf(chPos, "channel index %v out of range [0..7]", ch)
 		valid = false
 	}
 	return valid
@@ -3727,6 +3800,9 @@ func (l *lowerer) busSlotAccess(e ast.Expr) (bus, slot, dev string, ch int, ok b
 	if !isConn {
 		l.diags.Errorf(connIdx.Index.Pos(), "connection index must be a compile-time constant")
 		return "", "", "", 0, false
+	}
+	if !l.checkChannelValues(connIdx.Index.Pos(), connV, sel.Sel.Pos(), float64(c)) {
+		return "", "", "", 0, true
 	}
 	return id.Name, sel.Sel.Name, channelDev(d, connV), c, true
 }
@@ -3834,13 +3910,19 @@ func foldBin(op ir.BinOp, a, b *ir.Const) (*ir.Const, bool) {
 		return nil, false
 	}
 	x, y := a.V, b.V
+	fold := func(r float64) (*ir.Const, bool) {
+		if math.IsNaN(r) {
+			return nil, false // keep NaN as a runtime op (no bare nan literal)
+		}
+		return &ir.Const{V: r}, true
+	}
 	switch op {
 	case ir.Add:
-		return &ir.Const{V: x + y}, true
+		return fold(x + y)
 	case ir.Sub:
-		return &ir.Const{V: x - y}, true
+		return fold(x - y)
 	case ir.Mul:
-		return &ir.Const{V: x * y}, true
+		return fold(x * y)
 	case ir.Div:
 		// IC10 arithmetic is pure IEEE (review §2.9-G1, verified against the
 		// decompiled game `_DIV_Operation`): `1/0`→+Inf, `-1/0`→-Inf, `0/0`→NaN.
@@ -3878,9 +3960,9 @@ func foldBin(op ir.BinOp, a, b *ir.Const) (*ir.Const, bool) {
 	case ir.Shr:
 		return &ir.Const{V: float64(int64(x) >> uint(int64(y)&63))}, true
 	case ir.Min:
-		return &ir.Const{V: math.Min(x, y)}, true
+		return fold(math.Min(x, y))
 	case ir.Max:
-		return &ir.Const{V: math.Max(x, y)}, true
+		return fold(math.Max(x, y))
 	}
 	return nil, false
 }

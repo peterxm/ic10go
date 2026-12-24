@@ -126,7 +126,7 @@ func TestPrinterBuilders(t *testing.T) {
     put(d0, 6, printer.deviceSetLock(1))
     put(d0, 7, printer.ejectReagent(hash("Iron")))
     put(d0, 8, printer.ejectAllReagents())
-    put(d0, 9, printer.missingRecipeReagent(2, hash("Iron")))
+    put(d0, 9, printer.missingRecipeReagent(2, hash("ItemIronOre")))
 }`
 	code := mustCompile(t, src)
 	for _, want := range []string{
@@ -139,7 +139,7 @@ func TestPrinterBuilders(t *testing.T) {
 		"put d0 6 262",             // 1<<8 | DeviceSetLock(6)
 		"put d0 7 -170686176761",   // hash("Iron")<<8 | EjectReagent(7)
 		"put d0 8 8",               // EjectAllReagents
-		"put d0 9 -43695661252087", // 2<<8 | hash("Iron")<<16 | MissingRecipeReagent(9)
+		"put d0 9 115240322138633", // 2<<8 | hash("ItemIronOre")<<16 | MissingRecipeReagent(9)
 	} {
 		if !strings.Contains(code, want) {
 			t.Errorf("code missing %q:\n%s", want, code)
@@ -151,16 +151,48 @@ func TestPrinterBuilders(t *testing.T) {
 // width is a compile error instead of silently spilling into the next field.
 func TestBuilderFieldValidation(t *testing.T) {
 	cases := []string{
-		"func main() { put(d0, 0, printer.executeRecipe(300, 1)) }\n",        // quantity is 8 bits
-		"func main() { put(d0, 0, printer.stackPointer(1 << 20)) }\n",        // index is 16 bits
-		"func main() { put(d0, 0, printer.missingRecipeReagent(300, 1)) }\n", // quantity ceil is 8 bits
-		"func main() { put(d0, 0, sorter.filterQuantity(Less, 100000)) }\n",  // quantity is 16 bits
-		"func main() { put(d0, 0, sorter.filterPrefabHash(1 << 40)) }\n",     // hash is 32 bits
+		// Quantity / count / address / index / class fields are unsigned.
+		"func main() { put(d0, 0, printer.executeRecipe(300, 1)) }\n",
+		"func main() { put(d0, 0, printer.executeRecipe(-1, 1)) }\n",
+		"func main() { put(d0, 0, printer.executeRecipe(1, 1 << 31)) }\n", // prefab hash is signed 32 bits
+		"func main() { put(d0, 0, printer.stackPointer(1 << 20)) }\n",
+		"func main() { put(d0, 0, printer.stackPointer(-1)) }\n",
+		"func main() { put(d0, 0, printer.jumpIfNextInvalid(-1)) }\n",
+		"func main() { put(d0, 0, printer.jumpToAddress(1 << 16)) }\n",
+		"func main() { put(d0, 0, printer.deviceSetLock(-1)) }\n",
+		"func main() { put(d0, 0, printer.missingRecipeReagent(300, 1)) }\n",
+		"func main() { put(d0, 0, printer.missingRecipeReagent(-1, 1)) }\n",
+		"func main() { put(d0, 0, printer.missingRecipeReagent(1, -1)) }\n", // uint32 hash
+		"func main() { put(d0, 0, sorter.filterQuantity(Less, 100000)) }\n",
+		"func main() { put(d0, 0, sorter.filterQuantity(Less, -1)) }\n",
+		"func main() { put(d0, 0, sorter.filterQuantity(-1, 1)) }\n",
+		"func main() { put(d0, 0, sorter.filterSortingClass(Equals, -1)) }\n",
+		"func main() { put(d0, 0, sorter.filterSlotType(Equals, -1)) }\n",
+		"func main() { put(d0, 0, sorter.limitNextExecutionByCount(-1)) }\n",
+		"func main() { put(d0, 0, sorter.filterPrefabHash(1 << 40)) }\n",
+		"func main() { put(d0, 0, sorter.filterPrefabHash(1 << 31)) }\n", // signed max is 2^31-1
 	}
 	for _, src := range cases {
 		_, diags, err := ic10.Compile("t.icg", []byte(src))
 		if err != nil || !diags.HasErrors() {
 			t.Errorf("src %q: want a compile error, got diags=%v err=%v", src, diags.Diags, err)
+		}
+	}
+	// Signed fields still accept negative constants and their exact boundaries.
+	okCases := []string{
+		"func main() { put(d0, 0, sorter.filterPrefabHash(-1 << 31)) }\n",
+		"func main() { put(d0, 0, sorter.filterPrefabHash((1 << 31) - 1)) }\n",
+		"func main() { put(d0, 0, sorter.filterPrefabHashNotEquals(-1)) }\n",
+		"func main() { put(d0, 0, printer.executeRecipe(255, -(1 << 31))) }\n",
+		"func main() { put(d0, 0, printer.ejectReagent(-1)) }\n",
+		"func main() { put(d0, 0, printer.missingRecipeReagent(255, 4294967295)) }\n",
+		"func main() { put(d0, 0, sorter.limitNextExecutionByCount(4294967295)) }\n",
+		"func main() { put(d0, 0, printer.stackPointer(65535)) }\n",
+	}
+	for _, src := range okCases {
+		_, diags, err := ic10.Compile("t.icg", []byte(src))
+		if err != nil || diags.HasErrors() {
+			t.Errorf("src %q: want clean compile, got diags=%v err=%v", src, diags.Diags, err)
 		}
 	}
 }

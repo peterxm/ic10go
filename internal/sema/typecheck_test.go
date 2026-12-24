@@ -76,13 +76,13 @@ func TestTypeCheckMissingReturnValue(t *testing.T) {
 	}
 }
 
-func TestTypeCheckMissingReturnWarning(t *testing.T) {
+func TestTypeCheckMissingReturnError(t *testing.T) {
 	_, diags := check(t, "func f() num { d0.On = 1 }\nfunc main() { d1.On = f() }\n")
-	if diags.HasErrors() {
-		t.Fatalf("unexpected errors: %v", diags.Diags)
+	if !diags.HasErrors() {
+		t.Fatalf("a non-void function with a missing return must be an error: %v", diags.Diags)
 	}
 	if !hasDiag(diags, "missing return at end") {
-		t.Errorf("expected a missing-return warning, got %v", diags.Diags)
+		t.Errorf("expected a missing-return error, got %v", diags.Diags)
 	}
 }
 

@@ -346,6 +346,9 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 			return nil, false
 		}
 		arg := func(j int) (*vm.Instr, bool) {
+			if j < 0 || j >= len(instrs) {
+				return nil, false
+			}
 			ins := instrs[j]
 			return ins, ins != nil
 		}
@@ -367,6 +370,15 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 			}
 			return ins, true
 		}
+		// combines reports whether an `or` instruction writes dst and reads a
+		// and b (in either operand order).
+		combines := func(ins *vm.Instr, dst, a, b string) bool {
+			if ins == nil || ins.Op != "or" || len(ins.Args) != 3 || ins.Args[0] != dst {
+				return false
+			}
+			return (ins.Args[1] == a && ins.Args[2] == b) ||
+				(ins.Args[1] == b && ins.Args[2] == a)
+		}
 		idx := instrs[i].Args[0]
 		if !isReg(idx) || idx == "ra" {
 			return nil, false
@@ -376,62 +388,173 @@ func analyzeProg(prog *vm.Program, opts Options) (*Report, error) {
 		if !ok || a.Args[0] != idx || a.Args[1] != idx || a.Args[2] != "1" {
 			return nil, false
 		}
-		// bnez flag <anything>: the branch that gates the table
+		// bnez flag <anything>: the branch that gates the table must test the
+		// register holding the combined out-of-range/guard result.
 		b, ok := one(i-2, "bnez", 2)
-		if !ok {
+		if !ok || !isReg(b.Args[0]) {
 			return nil, false
 		}
 		flag := b.Args[0]
-		// The final `or` combines the bounds check (and optionally a
-		// non-integer/NaN guard) into flag.
-		o, ok := one(i-3, "or", 3)
-		if !ok || o.Args[0] != flag {
-			return nil, false
-		}
-		// Optional guard: trunc tr tag; sne ni tag tr.
-		bp := i - 3
-		if sn, ok := one(i-4, "sne", 3); ok {
-			if tr, ok := one(i-5, "trunc", 2); ok && sn.Args[1] == tr.Args[1] && sn.Args[2] == tr.Args[0] {
-				bp = i - 6
+
+		// checkBounds validates the exact bounds sequence ending at base:
+		//
+		//	sltz rL checked
+		//	sgt  rG checked K
+		//	or   out rL rG
+		//
+		// and returns the checked register, K, and whether the shape matched.
+		checkBounds := func(orIdx int, out string) (checked string, k int, ok bool) {
+			g, ok := one(orIdx-1, "sgt", 3)
+			if !ok || !isReg(g.Args[0]) || !isReg(g.Args[1]) {
+				return "", 0, false
 			}
+			k, err := strconv.Atoi(g.Args[2])
+			if err != nil || k < 0 {
+				return "", 0, false
+			}
+			l, ok := one(orIdx-2, "sltz", 2)
+			if !ok || !isReg(l.Args[0]) || !isReg(l.Args[1]) || l.Args[0] == g.Args[0] {
+				return "", 0, false
+			}
+			if l.Args[1] != g.Args[1] {
+				return "", 0, false
+			}
+			checked = g.Args[1]
+			// The comparison outputs and the combined result must not clobber
+			// the checked value before the add/jr uses it.
+			if l.Args[0] == checked || g.Args[0] == checked || out == checked {
+				return "", 0, false
+			}
+			bo, ok := one(orIdx, "or", 3)
+			if !ok || !combines(bo, out, l.Args[0], g.Args[0]) {
+				return "", 0, false
+			}
+			return checked, k, true
 		}
-		bo, ok := one(bp, "or", 3)
-		if !ok {
+		// writes reports whether ins writes reg (first operand destination).
+		writes := func(ins *vm.Instr, reg string) bool {
+			return ins != nil && regDestOps[ins.Op] && len(ins.Args) > 0 && ins.Args[0] == reg
+		}
+		intConst := func(s string) bool {
+			_, err := strconv.Atoi(s)
+			return err == nil
+		}
+		// relates reports whether checked is defined from gtag by an integer
+		// translation (checked = gtag +/- integer), preserving integrality.
+		relates := func(ins *vm.Instr, checked, gtag string) bool {
+			if ins == nil || len(ins.Args) < 2 || ins.Args[0] != checked {
+				return false
+			}
+			switch ins.Op {
+			case "move":
+				return len(ins.Args) == 2 && ins.Args[1] == gtag
+			case "sub", "add":
+				if len(ins.Args) != 3 {
+					return false
+				}
+				return (ins.Args[1] == gtag && intConst(ins.Args[2])) ||
+					(ins.Args[2] == gtag && intConst(ins.Args[1]))
+			}
+			return false
+		}
+
+		var checked string
+		var K int
+		o, hasOuter := one(i-3, "or", 3)
+		if !hasOuter || o.Args[0] != flag {
 			return nil, false
 		}
-		g, ok := one(bp-1, "sgt", 3)
-		if !ok {
-			return nil, false
-		}
-		K, err := strconv.Atoi(g.Args[2])
-		if err != nil || K < 0 {
-			return nil, false
-		}
-		l, ok := one(bp-2, "sltz", 2)
-		if !ok {
-			return nil, false
-		}
-		tag := g.Args[1]
-		if l.Args[1] != tag {
-			return nil, false
-		}
-		// idx is either the same register as the checked tag, or a copy made by
-		// a preceding `move idx tag` (register coalescing can leave the copy).
-		if idx != tag {
-			found := false
-			for j := bp - 3; j >= 0 && j >= bp-12; j-- {
-				ins, ok := arg(j)
-				if ok && ins.Op == "move" && len(ins.Args) == 2 && ins.Args[0] == idx && ins.Args[1] == tag {
-					found = true
+		sn, okSN := one(i-4, "sne", 3)
+		tr, okTR := one(i-5, "trunc", 2)
+		if okSN && okTR && isReg(sn.Args[0]) && isReg(tr.Args[0]) &&
+			isReg(sn.Args[1]) && sn.Args[1] == tr.Args[1] && sn.Args[2] == tr.Args[0] {
+			// Guarded form: `or flag bad0 nonInt`, where bad0 comes from the
+			// bounds `or` two instructions above and nonInt from sne/trunc.
+			if tr.Args[0] == tr.Args[1] {
+				return nil, false // trunc in place cannot prove integrality
+			}
+			bad0 := ""
+			if o.Args[1] == sn.Args[0] && isReg(o.Args[2]) {
+				bad0 = o.Args[2]
+			} else if o.Args[2] == sn.Args[0] && isReg(o.Args[1]) {
+				bad0 = o.Args[1]
+			} else {
+				return nil, false
+			}
+			if bad0 == sn.Args[0] || bad0 == tr.Args[0] {
+				return nil, false // guard or trunc would clobber the bounds result
+			}
+			checked, K, ok = checkBounds(i-6, bad0)
+			if !ok {
+				return nil, false
+			}
+			// The guard's source tag must survive the bounds computation, and
+			// neither the trunc/sne/outer-or outputs may clobber checked.
+			gtag := sn.Args[1]
+			lo, okL := one(i-8, "sltz", 2)
+			if !okL {
+				return nil, false
+			}
+			hi, okG := one(i-7, "sgt", 3)
+			if !okG {
+				return nil, false
+			}
+			if gtag == lo.Args[0] || gtag == hi.Args[0] || gtag == bad0 || gtag == tr.Args[0] {
+				return nil, false
+			}
+			if sn.Args[0] == checked || tr.Args[0] == checked || flag == checked || bad0 == checked {
+				return nil, false
+			}
+			if gtag != checked {
+				// Non-zero table low: checked = tag - int; verify that relation at
+				// the nearest definition of checked before the comparisons.
+				found := false
+				for j := i - 9; j >= 0 && j >= i-20; j-- {
+					ins, ok := arg(j)
+					if !ok {
+						break
+					}
+					if !writes(ins, checked) {
+						continue
+					}
+					found = relates(ins, checked, gtag)
 					break
 				}
+				if !found {
+					return nil, false
+				}
+			}
+		} else {
+			// Unguarded form: the outer `or` is itself the bounds `or` writing
+			// flag, combining the exact sltz/sgt outputs.
+			checked, K, ok = checkBounds(i-3, flag)
+			if !ok {
+				return nil, false
+			}
+			if flag == checked {
+				return nil, false
+			}
+		}
+		// idx is either the same register as the checked value, or a copy made
+		// by a preceding `move idx checked` (register coalescing can leave the
+		// copy).
+		if idx != checked {
+			found := false
+			for j := i - 2; j >= 0 && j >= i-16; j-- {
+				ins, ok := arg(j)
+				if !ok {
+					break
+				}
+				if !writes(ins, idx) {
+					continue
+				}
+				found = ins.Op == "move" && len(ins.Args) == 2 && ins.Args[1] == checked
+				break
 			}
 			if !found {
 				return nil, false
 			}
 		}
-		_ = o
-		_ = bo
 		// K+1 consecutive `j` entry lines right after the jr, all resolvable.
 		if i+K+1 >= len(instrs) {
 			return nil, false

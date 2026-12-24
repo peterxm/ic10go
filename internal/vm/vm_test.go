@@ -97,6 +97,15 @@ func TestRunTicks(t *testing.T) {
 	if spin.Regs[0] >= DefaultTickLimit || spin.Regs[0] < DefaultTickLimit/4 {
 		t.Errorf("non-yielding ran %v instructions in one tick, want about %d", spin.Regs[0], DefaultTickLimit)
 	}
+	if spin.Ticks != 1 {
+		t.Errorf("non-yielding tick count = %d, want 1 (even without a yield)", spin.Ticks)
+	}
+	if err := spin.RunTicks(2); err != nil {
+		t.Fatal(err)
+	}
+	if spin.Ticks != 3 {
+		t.Errorf("after 3 budget-limited ticks Ticks = %d, want 3", spin.Ticks)
+	}
 
 	small := New()
 	small.TickLimit = 16
@@ -131,7 +140,7 @@ func TestOnRead(t *testing.T) {
 }
 
 // TestWorldRunTicks checks the lockstep world advances the same number of ticks
-// on every chip.
+// on every chip, including budget-limited chips without a yield.
 func TestWorldRunTicks(t *testing.T) {
 	w := NewWorld()
 	a, b := w.AddChip(), w.AddChip()
@@ -145,6 +154,42 @@ func TestWorldRunTicks(t *testing.T) {
 	}
 	if a.Ticks != 4 || b.Ticks != 4 {
 		t.Errorf("ticks = %d/%d, want 4/4", a.Ticks, b.Ticks)
+	}
+	// A non-yielding chip also gets one tick per budget-limited pass.
+	sp := w.AddChip()
+	if err := sp.Load("L:\nadd r0 r0 1\nj L"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.RunTicks(2); err != nil {
+		t.Fatal(err)
+	}
+	if sp.Ticks != 2 {
+		t.Errorf("non-yielding world chip Ticks = %d, want 2", sp.Ticks)
+	}
+}
+
+// TestWorldRunTicksInterleavesInstructions verifies true tick-level lockstep:
+// chips take turns one instruction at a time, not one full tick each.
+func TestWorldRunTicksInterleavesInstructions(t *testing.T) {
+	w := NewWorld()
+	a, b := w.AddChip(), w.AddChip()
+	if err := a.Load("s db:0 Channel0 1\ns db:0 Channel0 2\nyield\nj 0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Load("l r0 db:0 Channel0\ns d0 First r0\nl r1 db:0 Channel0\ns d0 Second r1\nyield\nj 0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.RunTicks(1); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.Get("d0", "First"); got != 1 {
+		t.Errorf("First = %v, want 1 (chip B's first instruction must see chip A's first write)", got)
+	}
+	if got := w.Get("d0", "Second"); got != 2 {
+		t.Errorf("Second = %v, want 2 (chip B's third instruction must see chip A's second write)", got)
+	}
+	if a.Ticks != 1 || b.Ticks != 1 {
+		t.Errorf("ticks = %d/%d, want 1/1", a.Ticks, b.Ticks)
 	}
 }
 
@@ -388,6 +433,44 @@ func TestWorldWire(t *testing.T) {
 	}
 	if got := w.Get("d0", "Setting"); got != 42 {
 		t.Errorf("d0.Setting = %v, want 42 (wired access points not shared)", got)
+	}
+}
+
+func TestWorldIsolateUnwiredAccessPoints(t *testing.T) {
+	isolated := NewWorld()
+	isolated.IsolateUnwiredAccessPoints()
+	a := isolated.AddChip()
+	b := isolated.AddChip()
+	if err := a.Load("s db:0 Channel0 42\nj 0\n"); err != nil {
+		t.Fatalf("load a: %v", err)
+	}
+	if err := b.Load("l r0 db:0 Channel0\ns d0 Setting r0\nj 0\n"); err != nil {
+		t.Fatalf("load b: %v", err)
+	}
+	if err := isolated.Run(30); err != nil && err != ErrStepLimit {
+		t.Fatalf("run: %v", err)
+	}
+	if got := isolated.Get("d0", "Setting"); got == 42 {
+		t.Errorf("unwired db:0 shared across chips with IsolateUnwiredAccessPoints: got %v", got)
+	}
+
+	// Explicitly wiring the access points shares them again.
+	wired := NewWorld()
+	wired.IsolateUnwiredAccessPoints()
+	a = wired.AddChip()
+	b = wired.AddChip()
+	if err := a.Load("s db:0 Channel0 42\nj 0\n"); err != nil {
+		t.Fatalf("load a: %v", err)
+	}
+	if err := b.Load("l r0 db:0 Channel0\ns d0 Setting r0\nj 0\n"); err != nil {
+		t.Fatalf("load b: %v", err)
+	}
+	wired.Wire("db:0")
+	if err := wired.Run(30); err != nil && err != ErrStepLimit {
+		t.Fatalf("run: %v", err)
+	}
+	if got := wired.Get("d0", "Setting"); got != 42 {
+		t.Errorf("explicitly wired db:0 = %v, want 42", got)
 	}
 }
 

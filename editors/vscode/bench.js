@@ -68,6 +68,34 @@ function fmtStackValue(v) {
     return String(Number(n.toPrecision(10)));
 }
 
+// programDataForChip builds the per-chip data block stored in programData after
+// a push. For a multi-chip build the top-level data block carries access/layout
+// (and mirrors chip 0's loader), so chip loader/loaders/setup must be taken
+// from the chosen chip (or an optional per-chip `data` block) while keeping the
+// shared access/layout and any per-chip start/end/sentinel fields.
+function programDataForChip(out, chip) {
+    const top = (out && out.data) || {};
+    const own = (chip && chip.data) || {};
+    const data = Object.assign({}, top, own);
+    if (chip) {
+        delete data.loader;
+        delete data.loaders;
+        delete data.setup;
+        delete data.needed;
+        const loader = own.loader !== undefined ? own.loader : chip.loader;
+        const loaders = own.loaders !== undefined ? own.loaders : chip.loaders;
+        const setup = own.setup !== undefined ? own.setup : chip.setup;
+        const needed = own.needed !== undefined ? !!own.needed : !!(loader || (loaders && loaders.length));
+        if (loader !== undefined) data.loader = loader;
+        if (loaders !== undefined) data.loaders = loaders;
+        if (setup !== undefined) data.setup = setup;
+        data.needed = needed;
+    }
+    if (!data.access && top.access) data.access = top.access;
+    if (!data.layout && top.layout) data.layout = top.layout;
+    return data;
+}
+
 // ---------------------------------------------------------------------------
 // NDJSON client
 // ---------------------------------------------------------------------------
@@ -1199,6 +1227,7 @@ class Bench {
         cmd('icg.bench.loadSave', () => this.loadSave());
         cmd('icg.bench.runScenario', () => this.runScenario());
         cmd('icg.bench.openPanel', () => this.openPanel());
+        cmd('icg.bench.actions', () => this.actionsMenu());
         cmd('icg.bench.selectChip', (chip) => this.selectChip(chip));
         cmd('icg.bench.track', (arg) => this.trackChip(arg));
         cmd('icg.bench.trackPlayer', () => this.trackPlayer());
@@ -1306,6 +1335,74 @@ class Bench {
         if (this.tree) this.tree.refresh();
         this.renderPanel();
         this.updateRunLine();
+    }
+
+    // actionsMenu is the single "more actions" entry for the view title bar:
+    // a grouped QuickPick instead of two dozen title icons.
+    async actionsMenu() {
+        const connected = !!this.conn;
+        const watching = !!this.watching;
+        const paused = !!(this.state && this.state.paused);
+        const SEP = (vscode.QuickPickItemKind && vscode.QuickPickItemKind.Separator) || -1;
+        const items = [];
+        const sep = (label) => items.push({ label, kind: SEP });
+        const add = (icon, label, description, run) => items.push({
+            label: `$(${icon}) ${label}`,
+            description: description || '',
+            run,
+        });
+        const exec = (cmd) => () => vscode.commands.executeCommand(cmd);
+
+        sep(t('Connection', '连接'));
+        if (connected) {
+            add('plug', t('Reconnect', '重新连接'), `${this.cfg().host}:${this.cfg().port}`, () => this.reconnect());
+            add('debug-disconnect', t('Disconnect', '断开连接'), '', () => this.disconnect());
+        } else {
+            add('plug', t('Connect to Game Testbench', '连接游戏测试台'), `${this.cfg().host}:${this.cfg().port}`, () => this.connect(false));
+        }
+        add('refresh', t('Refresh Chip State', '刷新芯片状态'), '', exec('icg.bench.refresh'));
+        add('folder-opened', t('Load Save', '载入存档'), '', exec('icg.bench.loadSave'));
+
+        sep(t('Upload / Program', '上传 / 程序'));
+        add('cloud-upload', t('Upload to Game', '上传到游戏'), '', exec('icg.bench.push'));
+        add('cloud-upload', t('Upload and Pause at First Line', '上传并暂停在第一行'), '', exec('icg.bench.pushAndBreak'));
+        add('cloud-download', t('Download from Game', '从游戏下载'), '', exec('icg.bench.pull'));
+        add('beaker', t('Run Testbench Scenario', '运行测试台场景'), '', exec('icg.bench.runScenario'));
+        add('go-to-file', t('Run to Cursor', '运行到光标'), '', exec('icg.bench.runToLine'));
+
+        sep(t('Execution', '执行'));
+        add('pulse', watching ? t('Live Updates: On', '实时刷新：开') : t('Live Updates: Off', '实时刷新：关'), '', exec('icg.bench.watch'));
+        add(paused ? 'debug-continue' : 'debug-pause', paused ? t('Resume Game', '继续游戏') : t('Pause Game', '暂停游戏'), '', exec('icg.bench.pause'));
+        add('debug-step-over', t('Step One Tick', '单步一个 tick'), '', exec('icg.bench.step'));
+        add('debug-step-into', t('Step One Instruction', '单步一条指令'), '', exec('icg.bench.stepIns'));
+        add('debug-continue', t('Run Ticks', '运行 N tick'), `${this.cfg().runTicks} ticks`, exec('icg.bench.runTicks'));
+        add('debug-restart', t('Reset Chip', '重置芯片'), '', exec('icg.bench.reset'));
+
+        sep(t('Inspect', '检查'));
+        add('open-preview', t('Open Chip State Panel', '打开芯片状态面板'), '', exec('icg.bench.openPanel'));
+        add('symbol-structure', t('Show Port Wiring', '查看端口接线'), '', exec('icg.bench.ports'));
+        add('search', t('Find Devices', '按名字查设备'), '', exec('icg.bench.devices'));
+        add('search', t('Lookup ReferenceIds', '反查 ReferenceId'), '', exec('icg.bench.queryIds'));
+        add('output', t('Show Device Writes', '查看设备写序列'), '', exec('icg.bench.writes'));
+        add('split-horizontal', t('Compare Chips', '多芯片对比'), '', exec('icg.bench.compare'));
+        add('save-as', t('Export Stack as Loader', '导出栈数据'), '', exec('icg.bench.exportStack'));
+
+        sep(t('Locate / Server', '定位 / 服务器'));
+        add('location', t('Track a Player', '追踪玩家'), '', exec('icg.bench.trackPlayer'));
+        add('search', t('Find Hosts by Position', '按坐标找芯片'), '', exec('icg.bench.findAt'));
+        if (this.nearOnly) {
+            add('filter-filled', t('Show All Hosts', '显示全部芯片'), '', exec('icg.bench.clearNear'));
+        } else {
+            add('filter', t('Only Hosts Near Me', '只看身边芯片'), '', exec('icg.bench.filterNear'));
+        }
+        add('sort-precedence', t('Sort Server List', '服务器列表排序'), this.serverSort || 'name', exec('icg.bench.serverSort'));
+        add('pulse', t('Ping Server List', 'Ping 服务器列表'), '', exec('icg.bench.pingServers'));
+
+        const pick = await vscode.window.showQuickPick(items, {
+            title: t('IC10 Testbench Actions', 'IC10 测试台操作'),
+            matchOnDescription: true,
+        });
+        if (pick && typeof pick.run === 'function') await pick.run();
     }
 
     // connectionMenu is the connected tree node's action: reconnect,
@@ -1661,7 +1758,7 @@ class Bench {
             let code = out.code;
             let lineMap = out.lineMap;
             let vars = out.vars;
-            let data = out.data;
+            let data = programDataForChip(out, undefined);
             let chipLabel = '';
             if (Array.isArray(out.chips) && out.chips.length > 1) {
                 const item = await vscode.window.showQuickPick(
@@ -1677,10 +1774,17 @@ class Bench {
                 code = c.code;
                 lineMap = c.lineMap;
                 vars = c.vars;
-                data = { needed: !!(c.loader || (c.loaders && c.loaders.length)), loader: c.loader, loaders: c.loaders, setup: c.setup };
+                data = programDataForChip(out, c);
                 chipLabel = c.name || '';
             }
-            const loaders = (data && (data.loaders || (data.loader ? [data.loader] : []))) || [];
+            const loaders =
+                (data &&
+                    (Array.isArray(data.loaders) && data.loaders.some((l) => l && l.trim())
+                        ? data.loaders
+                        : data.loader
+                          ? [data.loader]
+                          : [])) ||
+                [];
             if (Array.isArray(lineMap) && lineMap.length) {
                 this.setProgramMap(doc, lineMap, vars);
             } else {
@@ -2968,8 +3072,8 @@ ${note}${diffNote}
         else if (m.type === 'track') this.trackDevice(m);
         else if (m.type === 'reset') this.reset();
         else if (m.type === 'copyHash' && m.name) this.copyHash(m.name);
-        else if (m.type === 'setDevice' && m.logic && (m.port || m.id)) this.setDevice({ port: m.port, id: m.id, slot: m.slot, logic: m.logic, value: m.value });
-        else if (m.type === 'pulse' && m.logic && (m.port || m.id)) this.pulseDevice({ port: m.port, id: m.id, slot: m.slot, logic: m.logic });
+        else if (m.type === 'setDevice' && m.logic && (m.port || m.id)) this.setDevice({ port: m.port, id: m.id, conn: m.conn, slot: m.slot, logic: m.logic, value: m.value });
+        else if (m.type === 'pulse' && m.logic && (m.port || m.id)) this.pulseDevice({ port: m.port, id: m.id, conn: m.conn, slot: m.slot, logic: m.logic });
     }
 
     // copyHash puts the source form of a prefab hash on the clipboard.
@@ -3017,6 +3121,42 @@ ${note}${diffNote}
     panelHtml() {
         const nonce = String(Date.now()) + Math.random().toString(36).slice(2);
         const csp = `default-src 'none'; style-src ${this.panel.webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
+        const i18n = {
+            overview: t('Overview', '概览'),
+            devices: t('Devices', '设备'),
+            network: t('Network', '网络设备'),
+            watch: t('Watch', '监视'),
+            registers: t('Registers', '寄存器'),
+            stack: t('Stack', '栈'),
+            program: t('Program', '程序'),
+            lines: t('lines', '行'),
+            noWatch: t('No watched variables at this line.', '当前行没有可监视的变量。'),
+            noDevices: t('No wired devices.', '没有已接线设备。'),
+            noNetwork: t('No network devices.', '没有网络设备。'),
+            findDevices: t('Find devices…', '查找设备…'),
+            lookupIds: t('Lookup IDs', '反查 ID'),
+            empty: t('empty', '空'),
+            logic: t('logic', '逻辑'),
+            slots: t('slots', '槽位'),
+            ports: t('ports', '端口'),
+            channels: t('Channels', '通道'),
+            filterHint: t('Filter…', '筛选…'),
+            filterOverview: t('Filter signals…', '筛选信号…'),
+            noMatch: t('no match', '没有匹配项'),
+            notConnected: t('Not connected.', '未连接。'),
+            noChip: t('No chip. Load the test-bench save or pick another chip.', '没有芯片。请载入测试台存档或选择其他芯片。'),
+            error: t('Error', '错误'),
+            line: t('line', '行'),
+            pause: t('Pause', '暂停'),
+            resume: t('Resume', '继续'),
+            run: t('Run', '运行'),
+            reset: t('Reset', '重置'),
+            watchOn: t('Watch', '实时'),
+            refresh: t('Refresh', '刷新'),
+            stepTick: t('Step', '步进'),
+            stepIns: t('Ins', '指令'),
+            setHint: t('click to set', '点击修改'),
+        };
         return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -3025,6 +3165,7 @@ ${note}${diffNote}
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>
   :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
   body {
     font-family: var(--vscode-font-family);
     font-size: var(--vscode-font-size);
@@ -3032,136 +3173,200 @@ ${note}${diffNote}
     background: transparent;
     padding: 0; margin: 0;
   }
-  header {
-    position: sticky; top: 0; z-index: 2;
-    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-    padding: 8px 14px;
+  .chrome {
+    position: sticky; top: 0; z-index: 10;
     background: var(--vscode-sideBar-background, var(--vscode-editor-background));
     border-bottom: 1px solid var(--vscode-editorWidget-border, rgba(128,128,128,.35));
   }
-  header .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--vscode-disabledForeground); flex: 0 0 auto; }
-  header .dot.on { background: var(--vscode-testing-iconPassed, #3fb950); box-shadow: 0 0 6px var(--vscode-testing-iconPassed, #3fb950); }
-  header .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 100%; }
-  header .line { color: var(--vscode-descriptionForeground); margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  header button, header .pill { white-space: nowrap; flex: 0 0 auto; }
+  .topbar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 14px 6px;
+    min-height: 38px;
+  }
+  .identity { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--vscode-disabledForeground); flex: 0 0 auto; }
+  .dot.on { background: var(--vscode-testing-iconPassed, #3fb950); box-shadow: 0 0 6px var(--vscode-testing-iconPassed, #3fb950); }
+  .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 38vw; }
+  .meta { display: flex; align-items: center; gap: 6px; color: var(--vscode-descriptionForeground); font-size: 11px; white-space: nowrap; flex: 0 0 auto; }
+  .meta .line { font-variant-numeric: tabular-nums; }
+  .controls { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+  .controls .sep { width: 1px; height: 18px; background: var(--vscode-editorWidget-border, rgba(128,128,128,.35)); margin: 0 3px; }
   button {
-    font-family: inherit; font-size: inherit;
+    font-family: inherit; font-size: 12px;
     color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
     background: var(--vscode-button-secondaryBackground, transparent);
     border: 1px solid var(--vscode-editorWidget-border, rgba(128,128,128,.35));
-    border-radius: 5px; padding: 3px 10px; cursor: pointer;
+    border-radius: 5px; padding: 3px 9px; cursor: pointer; white-space: nowrap;
   }
   button:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(128,128,128,.15)); }
   button.active { color: var(--vscode-button-foreground); background: var(--vscode-button-background); border-color: var(--vscode-button-background); }
-  main { padding: 14px 16px 32px; }
-  section { margin-bottom: 18px; }
+  .tabs {
+    display: flex; align-items: center; gap: 2px;
+    padding: 0 14px; min-height: 32px;
+  }
+  .tab {
+    background: none; border: none; border-bottom: 2px solid transparent; border-radius: 0;
+    padding: 6px 10px 5px; color: var(--vscode-descriptionForeground);
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .tab:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.12)); color: var(--vscode-foreground); }
+  .tab.active { color: var(--vscode-foreground); border-bottom-color: var(--vscode-focusBorder, #007fd4); font-weight: 600; }
+  .tab .count { font-size: 10px; padding: 0 5px; border-radius: 999px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); font-weight: 500; }
+  .tabspacer { flex: 1; }
+  #filter {
+    font-family: inherit; font-size: 12px;
+    color: var(--vscode-input-foreground); background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, rgba(128,128,128,.35));
+    border-radius: 5px; padding: 3px 8px; width: 180px; max-width: 34vw;
+  }
+  #filter:focus { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: -1px; }
+  main { padding: 14px 16px 36px; }
+  section.card {
+    margin-bottom: 12px; padding: 10px 12px;
+    border: 1px solid var(--vscode-editorWidget-border, rgba(128,128,128,.25));
+    border-radius: 8px;
+    background: var(--vscode-editorWidget-background, rgba(128,128,128,.04));
+  }
   h2 {
+    display: flex; align-items: center; gap: 8px;
     font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em;
     color: var(--vscode-descriptionForeground); margin: 0 0 8px;
   }
-  summary {
-    cursor: pointer; font-size: 11px; font-weight: 600; text-transform: uppercase;
-    letter-spacing: .08em; color: var(--vscode-descriptionForeground); margin: 0 0 8px;
+  h2 .pill { margin-left: auto; }
+  summary { cursor: pointer; }
+  details.card {
+    margin-bottom: 10px; padding: 8px 11px;
+    border: 1px solid var(--vscode-editorWidget-border, rgba(128,128,128,.25));
+    border-radius: 8px; background: var(--vscode-editorWidget-background, rgba(128,128,128,.04));
   }
-  summary::marker { color: var(--vscode-descriptionForeground); }
-  summary .pill { text-transform: none; letter-spacing: 0; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 6px; }
+  details.card > summary {
+    font-size: 12px; font-weight: 600; color: var(--vscode-foreground);
+    display: flex; align-items: center; gap: 8px; list-style: none;
+  }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary::before { content: '▸'; color: var(--vscode-descriptionForeground); width: 10px; }
+  details.card[open] > summary::before { content: '▾'; }
+  details.card > summary .pill { margin-left: auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 5px; }
   .cell {
     display: flex; justify-content: space-between; gap: 8px;
-    padding: 5px 9px; border-radius: 5px;
+    padding: 4px 9px; border-radius: 5px;
     background: var(--vscode-textCodeBlock-background, rgba(128,128,128,.08));
     border: 1px solid transparent;
   }
   .cell .k { color: var(--vscode-descriptionForeground); }
   .cell .v { font-family: var(--vscode-editor-font-family, monospace); font-variant-numeric: tabular-nums; }
   .cell.special { border-color: var(--vscode-charts-orange, #d18616); }
-  .cell.changed { animation: flash 1.1s ease-out; }
+  .cell.changed, tr.changed { animation: flash 1.1s ease-out; }
   .poke { cursor: pointer; }
-  .trackdev { background: none; border: none; color: var(--vscode-descriptionForeground); cursor: pointer; padding: 0 4px; font-size: 12px; }
-  .trackdev:hover { color: var(--vscode-focusBorder, #007fd4); }
   .poke:hover { border-color: var(--vscode-focusBorder, #007fd4); }
   @keyframes flash { 0% { background: var(--vscode-testing-iconPassed, #3fb950); color: #000; } 100% {} }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--vscode-editorWidget-border, rgba(128,128,128,.25)); }
-  th { color: var(--vscode-descriptionForeground); font-weight: 500; }
+  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--vscode-editorWidget-border, rgba(128,128,128,.22)); vertical-align: middle; }
+  th { color: var(--vscode-descriptionForeground); font-weight: 500; font-size: 11px; }
   td.port { font-family: var(--vscode-editor-font-family, monospace); color: var(--vscode-charts-blue, #3794ff); }
   td.num { font-family: var(--vscode-editor-font-family, monospace); text-align: right; font-variant-numeric: tabular-nums; }
-  .chans { margin: 2px 0 2px 10px; border-left: 2px solid var(--vscode-editorWidget-border, rgba(128,128,128,.35)); padding-left: 6px; }
-  .chans > summary { cursor: pointer; color: var(--vscode-descriptionForeground); }
+  .chans { margin: 6px 0 2px 6px; padding-left: 8px; border-left: 2px solid var(--vscode-editorWidget-border, rgba(128,128,128,.35)); }
+  .chans > summary { cursor: pointer; color: var(--vscode-descriptionForeground); font-size: 11px; }
+  .chans > summary .pill { margin-left: 6px; }
   .chanrow td:first-child { font-family: var(--vscode-editor-font-family, monospace); color: var(--vscode-charts-purple, #b180d7); }
   table.watch td:first-child { font-family: var(--vscode-editor-font-family, monospace); color: var(--vscode-charts-purple, #b180d7); }
-  table.watch td:last-child { text-align: right; }
-  table.watch tr.changed { animation: flash 1.1s ease-out; }
+  table.watch td:last-child { text-align: right; color: var(--vscode-descriptionForeground); }
   td input {
     width: 90px; text-align: right; font-family: var(--vscode-editor-font-family, monospace);
     color: var(--vscode-input-foreground); background: var(--vscode-input-background);
     border: 1px solid var(--vscode-input-border, rgba(128,128,128,.35)); border-radius: 4px; padding: 1px 5px;
   }
-  .empty { color: var(--vscode-descriptionForeground); font-style: italic; }
+  .empty { color: var(--vscode-descriptionForeground); font-style: italic; padding: 6px 0; }
+  .empty-state { padding: 26px 16px; text-align: center; color: var(--vscode-descriptionForeground); }
+  .empty-state button { margin-top: 10px; }
   .muted { color: var(--vscode-descriptionForeground); }
   .hashlabel { cursor: pointer; text-decoration: underline dotted; }
-  #filter {
-    font-family: inherit; font-size: inherit;
-    color: var(--vscode-input-foreground); background: var(--vscode-input-background);
-    border: 1px solid var(--vscode-input-border, rgba(128,128,128,.35));
-    border-radius: 5px; padding: 2px 8px; width: 140px; max-width: 100%; flex: 0 0 auto;
-  }
+  .trackdev { background: none; border: none; color: var(--vscode-descriptionForeground); cursor: pointer; padding: 0 4px; font-size: 12px; }
+  .trackdev:hover { color: var(--vscode-focusBorder, #007fd4); }
+  .toolbar { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .toolbar .grow { flex: 1; }
+  .pill { font-size: 10px; padding: 1px 7px; border-radius: 999px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); white-space: nowrap; }
   details.dev {
-    margin: 0 0 4px; padding: 3px 9px; border-radius: 6px;
+    margin: 0 0 6px; padding: 4px 10px; border-radius: 7px;
     border: 1px solid var(--vscode-editorWidget-border, rgba(128,128,128,.25));
+    background: var(--vscode-editor-background, transparent);
   }
   details.dev > summary {
+    list-style: none; margin: 0; padding: 3px 0;
     text-transform: none; letter-spacing: 0; font-size: var(--vscode-font-size);
-    font-weight: 500; margin: 0;
+    font-weight: 500; display: flex; align-items: center; gap: 7px;
   }
+  details.dev > summary::-webkit-details-marker { display: none; }
+  details.dev > summary::before { content: '▸'; color: var(--vscode-descriptionForeground); width: 9px; flex: 0 0 auto; }
+  details.dev[open] > summary::before { content: '▾'; }
+  details.dev > summary .pill { margin-left: auto; }
   details.dev table { margin-top: 4px; }
   details.dev td { padding: 2px 8px; border-bottom: none; }
   tr.logicrow { cursor: pointer; }
   tr.logicrow:hover td { background: var(--vscode-list-hoverBackground, rgba(128,128,128,.12)); }
   td.act { width: 1%; white-space: nowrap; }
-  button.pulse { padding: 0 7px; line-height: 1.4; }
+  button.pulse { padding: 0 6px; line-height: 1.3; }
   details.slots {
     margin-top: 6px; padding: 3px 9px; border-radius: 6px;
     border: 1px dashed var(--vscode-editorWidget-border, rgba(128,128,128,.35));
   }
-  details.slots > summary, details.slot > summary {
-    text-transform: none; letter-spacing: 0; font-size: var(--vscode-font-size); font-weight: 500; margin: 0;
-  }
+  details.slots > summary, details.slot > summary { font-size: 11px; color: var(--vscode-descriptionForeground); }
   details.slot { margin: 2px 0 2px 8px; }
   details.slot table { margin-top: 2px; }
   .dev.empty {
-    display: flex; align-items: center; gap: 8px; margin-bottom: 4px; padding: 3px 9px;
+    display: flex; align-items: center; gap: 8px; margin-bottom: 5px; padding: 5px 10px;
     border: 1px dashed var(--vscode-editorWidget-border, rgba(128,128,128,.25));
-    border-radius: 6px; color: var(--vscode-descriptionForeground);
+    border-radius: 7px; color: var(--vscode-descriptionForeground);
   }
   .port { font-family: var(--vscode-editor-font-family, monospace); color: var(--vscode-charts-blue, #3794ff); }
-  .pill { font-size: 10px; padding: 1px 7px; border-radius: 999px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); white-space: nowrap; }
+  .banner {
+    margin-bottom: 10px; padding: 8px 11px; border-radius: 7px;
+    border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100);
+    background: var(--vscode-inputValidation-errorBackground, rgba(190,17,0,.12));
+  }
+  .banner strong { color: var(--vscode-errorForeground, #f14c4c); }
 </style>
 </head>
 <body>
-<header>
-  <span class="dot" id="dot"></span>
-  <span class="title" id="chip">IC10</span>
-  <span class="pill" id="prog" style="display:none"></span>
-  <input id="filter" type="search" placeholder="filter…" />
-  <span class="line" id="line"></span>
-  <button id="pause">Pause</button>
-  <button id="step">Step</button>
-  <button id="stepins">${t('Ins', '指令')}</button>
-  <button id="run">Run</button>
-  <button id="reset">Reset</button>
-  <button id="watch">Watch</button>
-  <button id="refresh">Refresh</button>
-  <button id="devices">${t('Devices', '查设备')}</button>
-  <button id="findids">${t('IDs', '反查ID')}</button>
-</header>
-<main id="main"><p class="empty">Not connected.</p></main>
+<div class="chrome">
+  <header class="topbar">
+    <div class="identity">
+      <span class="dot" id="dot"></span>
+      <span class="title" id="chip">IC10</span>
+      <span class="meta">
+        <span class="pill" id="prog" style="display:none"></span>
+        <span class="line" id="line"></span>
+      </span>
+    </div>
+    <div class="controls">
+      <button id="pause" title="${t('Pause or resume the game', '暂停或继续游戏')}">${t('Pause', '暂停')}</button>
+      <button id="step" title="${t('Step one tick', '单步一个 tick')}">${t('Step', '步进')}</button>
+      <button id="stepins" title="${t('Step one instruction', '单步一条指令')}">${t('Ins', '指令')}</button>
+      <button id="run" title="${t('Run ticks', '运行若干 tick')}">${t('Run', '运行')}</button>
+      <button id="reset" title="${t('Reset chip', '重置芯片')}">${t('Reset', '重置')}</button>
+      <span class="sep"></span>
+      <button id="watch" title="${t('Toggle live updates', '切换实时刷新')}">${t('Watch', '实时')}</button>
+      <button id="refresh" title="${t('Refresh now', '立即刷新')}">${t('Refresh', '刷新')}</button>
+    </div>
+  </header>
+  <nav class="tabs">
+    <button class="tab active" data-tab="overview">${t('Overview', '概览')}</button>
+    <button class="tab" data-tab="devices">${t('Devices', '设备')} <span class="count" id="devCount">0</span></button>
+    <button class="tab" data-tab="network">${t('Network', '网络')} <span class="count" id="netCount">0</span></button>
+    <span class="tabspacer"></span>
+    <input id="filter" type="search" placeholder="${t('Filter signals…', '筛选信号…')}" />
+  </nav>
+</div>
+<main id="main"><p class="empty">${t('Not connected.', '未连接。')}</p></main>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
+  const L = ${JSON.stringify(i18n)};
   let prev = {};
   let prefabs = {};
   let filter = '';
   let lastMsg = null;
+  let activeTab = 'overview';
   const POKE_HINT = ${JSON.stringify(t('click to change the value', '点击修改该值'))};
   const TRACK_HINT = ${JSON.stringify(t('track in game (HUD compass)', '游戏中追踪（罗盘 HUD）'))};
   const TRACK_ICON = ${JSON.stringify('📍')};
@@ -3171,20 +3376,31 @@ ${note}${diffNote}
   });
   document.getElementById('refresh').addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
   document.getElementById('watch').addEventListener('click', () => vscode.postMessage({ type: 'watch' }));
-  document.getElementById('devices').addEventListener('click', () => vscode.postMessage({ type: 'devices' }));
-  document.getElementById('findids').addEventListener('click', () => vscode.postMessage({ type: 'queryIds' }));
   document.getElementById('pause').addEventListener('click', () => vscode.postMessage({ type: 'pause' }));
   document.getElementById('step').addEventListener('click', () => vscode.postMessage({ type: 'step' }));
   document.getElementById('stepins').addEventListener('click', () => vscode.postMessage({ type: 'stepIns' }));
   document.getElementById('run').addEventListener('click', () => vscode.postMessage({ type: 'run' }));
   document.getElementById('reset').addEventListener('click', () => vscode.postMessage({ type: 'reset' }));
+  document.querySelectorAll('.tab').forEach((el) => {
+    el.addEventListener('click', () => {
+      activeTab = el.getAttribute('data-tab') || 'overview';
+      document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === el));
+      document.getElementById('filter').placeholder = activeTab === 'overview' ? L.filterOverview : L.filterHint;
+      if (lastMsg) render(lastMsg);
+    });
+  });
   const openMap = {};
-  document.getElementById('main').addEventListener('click', (e) => {
+  document.addEventListener('click', (e) => {
     const el = e.target;
     const trk = el && el.closest ? el.closest('.trackdev') : null;
     if (trk) {
       vscode.postMessage({ type: 'track', id: Number(trk.getAttribute('data-id')), label: trk.getAttribute('data-label') || '' });
       e.stopPropagation();
+      return;
+    }
+    const act = el && el.closest ? el.closest('[data-action]') : null;
+    if (act) {
+      vscode.postMessage({ type: act.getAttribute('data-action') });
       return;
     }
     const poke = el && el.closest ? el.closest('.poke') : null;
@@ -3254,9 +3470,6 @@ ${note}${diffNote}
     for (const k of Object.keys(d.logic || {})) if (k.toLowerCase().indexOf(f) >= 0) return true;
     return false;
   }
-  // devSortKey orders the network list by name (then prefab), with the numeric
-  // ReferenceId as the tie-breaker: the game's cable order is arbitrary, and a
-  // scannable list beats a stable-but-opaque one.
   function devSortKey(d) {
     const id = d.id === undefined || d.id === null ? '' : String(d.id).padStart(12, '0');
     return ((d.name || d.prefab || '') + '\u0000' + id).toLowerCase();
@@ -3269,6 +3482,94 @@ ${note}${diffNote}
       ' title="' + esc(POKE_HINT) + '">' +
       '<span class="k">' + k + '</span><span class="v">' + num(v) + '</span></div>';
   }
+  function filtering(parts) {
+    if (!filter) return true;
+    return parts.join(' ').toLowerCase().indexOf(filter) >= 0;
+  }
+  function deviceCard(d, net) {
+    const keys = Object.keys(d.logic || {}).sort();
+    const did = d.id !== undefined ? d.id : (d.port || d.name || d.prefab || '');
+    const key = (net ? 'net:' : 'dev:') + did;
+    const present = d.present !== false;
+    if (!present || !keys.length) {
+      return '<div class="dev empty"><span class="port">' + esc(d.port || did) + '</span>' +
+        (d.binding ? ' <span class="muted">' + esc(d.binding) + '</span>' : '') +
+        ' <span class="muted">' + esc(L.empty) + '</span></div>';
+    }
+    const desc = d.name || d.prefab || '';
+    const slotCount = d.slots && d.slots.length ? d.slots.length : 0;
+    const chanCount = d.channels && d.channels.length ? d.channels.length : 0;
+    const head = (net ? '<span class="port">' + esc(did) + '</span> ' + esc(d.name || '') + ' <span class="muted">' + esc(d.prefab || '') + '</span>'
+      : '<span class="port">' + esc(d.port) + '</span>' + (d.binding ? ' <span class="muted">' + esc(d.binding) + '</span>' : '') + ' <span class="muted">' + esc(desc) + '</span>');
+    let html = '<details class="dev"' + (openMap[key] ? ' open' : '') + ' data-key="' + key + '"><summary>' + head +
+      ' <span class="pill">' + keys.length + ' ' + esc(L.logic) +
+      (slotCount ? ' · ' + slotCount + ' ' + esc(L.slots) : '') +
+      (chanCount ? ' · ' + chanCount + ' ' + esc(L.ports) : '') +
+      '</span>' + trackBtn(d.id, desc || d.port || '') + '</summary><table>';
+    const rowAttrs = net
+      ? ' data-id="' + esc(did) + '"'
+      : ' data-port="' + esc(d.port) + '"';
+    for (const k of keys) {
+      const fullKey = net ? 'net:' + did + '.' + k : d.port + '.' + k;
+      const changed = prev[fullKey] !== undefined && prev[fullKey] !== d.logic[k];
+      nextKey(fullKey, d.logic[k]);
+      html += '<tr class="logicrow' + (changed ? ' changed' : '') + '" ' + rowAttrs + ' data-logic="' + esc(k) + '" data-value="' + num(d.logic[k]) +
+        '" title="' + esc(L.setHint || '') + '"><td>' + esc(k) + '</td><td class="num">' + num(d.logic[k]) + hashTag(k, d.logic[k]) +
+        '</td><td class="act"><button class="pulse" title="0 → 1">⚡</button></td></tr>';
+    }
+    html += '</table>';
+    if (chanCount) {
+      for (const cn of d.channels) {
+        const vals = cn.channels || [];
+        const ckey = (net ? 'netchan:' : 'chan:') + did + ':' + cn.port;
+        html += '<details class="chans"' + (openMap[ckey] ? ' open' : '') + ' data-key="' + ckey +
+          '"><summary>' + esc(L.channels) + ' <span class="pill">' + cn.port + (cn.net !== undefined ? ' · net ' + cn.net : '') + ' · ' + vals.length + '</span></summary><table>';
+        for (let i = 0; i < vals.length; i++) {
+          const k = 'Channel' + i;
+          const connAttr = net ? ' data-id="' + esc(did) + '" data-conn="' + cn.port + '"' : ' data-port="' + esc(d.port) + ':' + cn.port + '"';
+          const fullKey = (net ? 'net:' + did + ':' + cn.port : d.port + ':' + cn.port) + '.' + k;
+          const changed = prev[fullKey] !== undefined && prev[fullKey] !== vals[i];
+          nextKey(fullKey, vals[i]);
+          html += '<tr class="logicrow chanrow' + (changed ? ' changed' : '') + '"' + connAttr + ' data-logic="' + k +
+            '" data-value="' + num(vals[i]) + '" title="' + esc(L.setHint || '') + '"><td>' + k +
+            '</td><td class="num">' + num(vals[i]) +
+            '</td><td class="act"><button class="pulse" title="0 → 1">⚡</button></td></tr>';
+        }
+        html += '</table></details>';
+      }
+    }
+    if (d.probe && Object.keys(d.probe).length) {
+      html += '<table class="probe">';
+      for (const pk of Object.keys(d.probe)) {
+        html += '<tr><td class="muted">' + esc(pk) + '</td><td class="num">' + esc(d.probe[pk]) + '</td></tr>';
+      }
+      html += '</table>';
+    }
+    if (slotCount) {
+      const skey = (net ? 'netslots:' : 'slots:') + (net ? did : d.port);
+      html += '<details class="slots"' + (openMap[skey] ? ' open' : '') + ' data-key="' + skey +
+        '"><summary>' + esc(L.slots) + ' <span class="pill">' + slotCount + '</span></summary>';
+      for (const s of d.slots) {
+        const lk = Object.keys(s.logic || {}).sort();
+        const bits = [];
+        if (s.logic && s.logic.Occupied !== undefined) bits.push('Occupied=' + num(s.logic.Occupied));
+        if (s.logic && s.logic.Quantity !== undefined) bits.push('Quantity=' + num(s.logic.Quantity));
+        if (s.logic && s.logic.Class !== undefined) bits.push('Class=' + num(s.logic.Class));
+        const skey2 = (net ? 'netslot:' : 'slot:') + (net ? did : d.port) + ':' + s.index;
+        html += '<details class="slot"' + (openMap[skey2] ? ' open' : '') + ' data-key="' + skey2 +
+          '"><summary>slot ' + s.index + (bits.length ? ' <span class="muted">' + bits.join('  ') + '</span>' : '') + '</summary><table>';
+        for (const k of lk) {
+          html += '<tr><td>' + esc(k) + '</td><td class="num">' + num(s.logic[k]) + hashTag(k, s.logic[k]) + '</td></tr>';
+        }
+        html += '</table></details>';
+      }
+      html += '</details>';
+    }
+    html += '</details>';
+    return html;
+  }
+  let next = {};
+  function nextKey(k, v) { next[k] = v; }
   function render(m) {
     const st = m.state;
     lastMsg = m;
@@ -3278,206 +3579,105 @@ ${note}${diffNote}
     const pauseBtn = document.getElementById('pause');
     if (pauseBtn) {
       const paused = !!(st && st.paused);
-      pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+      pauseBtn.textContent = paused ? L.resume : L.pause;
       pauseBtn.className = paused ? 'active' : '';
     }
     const runBtn = document.getElementById('run');
-    if (runBtn && m.runTicks) runBtn.textContent = 'Run ' + m.runTicks;
+    if (runBtn && m.runTicks) runBtn.textContent = L.run + ' ' + m.runTicks;
     const main = document.getElementById('main');
+    const devCount = st && st.devices ? st.devices.length : 0;
+    const netCount = m.netDevices ? m.netDevices.length : 0;
+    document.getElementById('devCount').textContent = String(devCount);
+    document.getElementById('netCount').textContent = String(netCount);
     if (!st || !st.chip) {
       document.getElementById('chip').textContent = 'IC10';
       document.getElementById('line').textContent = '';
       document.getElementById('prog').style.display = 'none';
-      main.innerHTML = '<p class="empty">' + (m.connected ? 'No chip. Load the test-bench save.' : 'Not connected.') + '</p>';
+      main.innerHTML = '<div class="empty-state">' + esc(m.connected ? L.noChip : L.notConnected) + '</div>';
       return;
     }
     const chip = st.chip;
-    const chipEl = document.getElementById('chip');
     const chipName = chip.name || chip.prefab || ('chip#' + chip.index);
+    const chipEl = document.getElementById('chip');
     chipEl.textContent = chipName;
     chipEl.title = chipName;
     const prog = document.getElementById('prog');
-    if (st.program) { prog.style.display = ''; prog.textContent = st.program.lines + ' lines'; }
+    if (st.program) { prog.style.display = ''; prog.textContent = st.program.lines + ' ' + L.lines; }
     else prog.style.display = 'none';
-    document.getElementById('line').textContent = st.line !== undefined ? 'line ' + (Number(st.line) + 1) : '';
+    document.getElementById('line').textContent = st.line !== undefined ? L.line + ' ' + (Number(st.line) + 1) : '';
 
-    const next = {};
+    next = {};
     let html = '';
-    if (m.watch && m.watch.length) {
-      html += '<section><h2>Watch <span class="pill">' + m.watch.length + '</span></h2><table class="watch">';
-      for (const w of m.watch) {
-        const key = 'w:' + w.name;
-        const changed = prev[key] !== undefined && prev[key] !== w.value;
-        next[key] = w.value;
-        const poke = w.reg ? ' data-reg="' + esc(w.reg) + '"' : '';
-        html += '<tr class="watchrow' + (poke ? ' poke' : '') + (changed ? ' changed' : '') + '"' + poke +
-          (poke ? ' title="' + esc(POKE_HINT) + '"' : '') + '><td>' + w.name +
-          '</td><td class="num">' + num(w.value) + '</td><td class="muted">' + w.reg +
-          (w.type ? ' · ' + w.type : '') + '</td></tr>';
-      }
-      html += '</table></section>';
-    }
-    if (st.registers) {
-      html += '<section><h2>Registers</h2><div class="grid">';
-      const order = ['r0','r1','r2','r3','r4','r5','r6','r7','r8','r9','r10','r11','r12','r13','r14','r15','ra','sp'];
-      for (const k of order) if (k in st.registers) { next[k] = st.registers[k]; html += cell(k, st.registers[k], k === 'sp' || k === 'ra'); }
-      html += '</div></section>';
-    }
-    if (st.stack) {
-      const sp = st.stack.sp || 0;
-      const vals = st.stack.values || {};
-      const keys = Object.keys(vals).map(Number).sort((a, b) => a - b);
-      html += '<section><details' + (openMap['stack'] ? ' open' : '') + ' data-key="stack"><summary>Stack <span class="pill">sp ' + sp + ' / ' + (st.stack.size || keys.length || '?') + ' · ' + keys.length + ' slots</span></summary><div class="grid">';
-      for (const i of keys) {
-        const v = vals[String(i)];
-        next['[' + i + ']'] = v;
-        html += cell('[' + i + ']', v, i === sp);
-      }
-      html += '</div></details></section>';
-    }
-    if (st.devices && st.devices.length) {
-      const devs = filter ? st.devices.filter((d) => devMatches(d, filter)) : st.devices;
-      html += '<section><h2>Devices</h2>';
-      if (!devs.length) html += '<p class="muted">no match</p>';
-      for (const d of devs) {
-        const keys = Object.keys(d.logic || {}).sort();
-        const binding = d.binding ? '<span class="k">' + d.binding + '</span>' : '';
-        const present = d.present !== false;
-        if (!present || !keys.length) {
-          html += '<div class="dev empty"><span class="port">' + d.port + '</span> ' + binding +
-            ' <span class="muted">empty</span></div>';
-          continue;
-        }
-        const desc = d.name || d.prefab || '';
-        const slotCount = d.slots && d.slots.length ? d.slots.length : 0;
-        const chanCount = d.channels && d.channels.length ? d.channels.length : 0;
-        html += '<details class="dev"' + (openMap['dev:' + d.port] ? ' open' : '') + ' data-key="dev:' + d.port + '"><summary><span class="port">' + d.port + '</span> ' + binding +
-          ' <span class="muted">' + desc + '</span> <span class="pill">' + keys.length + ' logic' + (slotCount ? ' · ' + slotCount + ' slots' : '') + (chanCount ? ' · ' + chanCount + ' ${t('ports', '端口')}' : '') +
-          '</span>' + trackBtn(d.id, desc || d.port) + '</summary><table>';
-        for (const k of keys) {
-          next[d.port + '.' + k] = d.logic[k];
-          html += '<tr class="logicrow" data-port="' + d.port + '" data-logic="' + k + '" data-value="' + num(d.logic[k]) +
-            '" title="${t('click to set', '点击修改')}"><td>' + k + '</td><td class="num">' + num(d.logic[k]) + hashTag(k, d.logic[k]) +
-            '</td><td class="act"><button class="pulse" title="${t('pulse 0 then 1', '脉冲：写 0 再写 1')}">⚡</button></td></tr>';
-        }
-        html += '</table>';
-        // Cable-network channels: a data port's eight shared Channel0..7 values
-        // (a Logic Memory has two ports). IC10 addresses them d<port>:<conn>
-        // Channel<n>; read-only here, since writing goes through a network.
-        if (chanCount) {
-          for (const cn of d.channels) {
-            const vals = cn.channels || [];
-            const ckey = 'chan:' + d.port + ':' + cn.port;
-            html += '<details class="chans"' + (openMap[ckey] ? ' open' : '') + ' data-key="' + ckey +
-              '"><summary>${t('Channels', '通道')} <span class="pill">' + cn.port + (cn.net !== undefined ? ' · net ' + cn.net : '') + ' · ' + vals.length + '</span></summary><table>';
-            for (let i = 0; i < vals.length; i++) {
-              const k = 'Channel' + i;
-              next[d.port + ':' + cn.port + '.' + k] = vals[i];
-              html += '<tr class="logicrow chanrow" data-port="' + d.port + ':' + cn.port + '" data-logic="' + k +
-                '" data-value="' + num(vals[i]) + '" title="${t('click to set', '点击修改')}"><td>' + k +
-                '</td><td class="num">' + num(vals[i]) +
-                '</td><td class="act"><button class="pulse" title="${t('pulse 0 then 1', '脉冲：写 0 再写 1')}">⚡</button></td></tr>';
-            }
-            html += '</table></details>';
-          }
-        }
-        if (d.probe && Object.keys(d.probe).length) {
-          html += '<table class="probe">';
-          for (const pk of Object.keys(d.probe)) {
-            html += '<tr><td class="muted">' + pk + '</td><td class="num">' + d.probe[pk] + '</td></tr>';
-          }
-          html += '</table>';
-        }
-        if (slotCount) {
-          const skey = 'slots:' + d.port;
-          html += '<details class="slots"' + (openMap[skey] ? ' open' : '') + ' data-key="' + skey +
-            '"><summary>Slots <span class="pill">' + slotCount + '</span></summary>';
-          for (const s of d.slots) {
-            const lk = Object.keys(s.logic || {}).sort();
-            const bits = [];
-            if (s.logic && s.logic.Occupied !== undefined) bits.push('Occupied=' + num(s.logic.Occupied));
-            if (s.logic && s.logic.Quantity !== undefined) bits.push('Quantity=' + num(s.logic.Quantity));
-            if (s.logic && s.logic.Class !== undefined) bits.push('Class=' + num(s.logic.Class));
-            const key = 'slot:' + d.port + ':' + s.index;
-            html += '<details class="slot"' + (openMap[key] ? ' open' : '') + ' data-key="' + key +
-              '"><summary>slot ' + s.index + (bits.length ? ' <span class="muted">' + bits.join('  ') + '</span>' : '') + '</summary><table>';
-            for (const k of lk) {
-              html += '<tr><td>' + k + '</td><td class="num">' + num(s.logic[k]) + hashTag(k, s.logic[k]) + '</td></tr>';
-            }
-            html += '</table></details>';
-          }
-          html += '</details>';
-        }
-        html += '</details>';
-      }
-      html += '</section>';
-    }
-    if (m.netDevices && m.netDevices.length) {
-      const nds = (filter ? m.netDevices.filter((d) => devMatches(d, filter)) : m.netDevices.slice())
-        .sort((a, b) => (devSortKey(a) < devSortKey(b) ? -1 : devSortKey(a) > devSortKey(b) ? 1 : 0));
-      html += '<section><h2>Network Devices <span class="pill">' + nds.length +
-        (filter && nds.length !== m.netDevices.length ? ' / ' + m.netDevices.length : '') + '</span></h2>';
-      if (!nds.length) html += '<p class="muted">no match</p>';
-      for (const d of nds) {
-        const dkeys = Object.keys(d.logic || {}).sort();
-        const did = d.id !== undefined ? d.id : (d.name || d.prefab || '');
-        const key = 'net:' + did;
-        const slotCount = d.slots && d.slots.length ? d.slots.length : 0;
-        const ndChan = d.channels && d.channels.length ? d.channels.length : 0;
-        html += '<details class="dev"' + (openMap[key] ? ' open' : '') + ' data-key="' + key +
-          '"><summary><span class="port">' + did + '</span> ' + (d.name || '') +
-          ' <span class="muted">' + esc(d.prefab || '') + '</span> <span class="pill">' + dkeys.length + ' logic' +
-          (slotCount ? ' · ' + slotCount + ' slots' : '') + (ndChan ? ' · ' + ndChan + ' ${t('ports', '端口')}' : '') +
-          '</span>' + trackBtn(d.id, d.name || d.prefab || '') + '</summary>';
-        if (dkeys.length) {
-          html += '<table>';
-          for (const k of dkeys) {
-            next['net:' + did + '.' + k] = d.logic[k];
-            html += '<tr class="logicrow" data-id="' + did + '" data-logic="' + k + '" data-value="' + num(d.logic[k]) +
-              '" title="click to set"><td>' + k + '</td><td class="num">' + num(d.logic[k]) + hashTag(k, d.logic[k]) +
-              '</td><td class="act"><button class="pulse" title="pulse 0 then 1">⚡</button></td></tr>';
-          }
-          html += '</table>';
-        }
-        if (ndChan) {
-          for (const cn of d.channels) {
-            const vals = cn.channels || [];
-            const ckey = 'netchan:' + did + ':' + cn.port;
-            html += '<details class="chans"' + (openMap[ckey] ? ' open' : '') + ' data-key="' + ckey +
-              '"><summary>${t('Channels', '通道')} <span class="pill">' + cn.port + (cn.net !== undefined ? ' · net ' + cn.net : '') + ' · ' + vals.length + '</span></summary><table>';
-            for (let i = 0; i < vals.length; i++) {
-              next['net:' + did + ':' + cn.port + '.Channel' + i] = vals[i];
-              html += '<tr class="logicrow chanrow" data-id="' + did + '" data-conn="' + cn.port + '" data-logic="Channel' + i +
-                '" data-value="' + num(vals[i]) + '" title="click to set"><td>Channel' + i +
-                '</td><td class="num">' + num(vals[i]) +
-                '</td><td class="act"><button class="pulse" title="pulse 0 then 1">⚡</button></td></tr>';
-            }
-            html += '</table></details>';
-          }
-        }
-        if (d.slots && d.slots.length) {
-          const skey = 'netslots:' + did;
-          html += '<details class="slots"' + (openMap[skey] ? ' open' : '') + ' data-key="' + skey +
-            '"><summary>Slots <span class="pill">' + d.slots.length + '</span></summary>';
-          for (const s of d.slots) {
-            const lk = Object.keys(s.logic || {}).sort();
-            const bits = [];
-            if (s.logic && s.logic.Occupied !== undefined) bits.push('Occupied=' + num(s.logic.Occupied));
-            if (s.logic && s.logic.Quantity !== undefined) bits.push('Quantity=' + num(s.logic.Quantity));
-            const skey2 = 'netslot:' + did + ':' + s.index;
-            html += '<details class="slot"' + (openMap[skey2] ? ' open' : '') + ' data-key="' + skey2 +
-              '"><summary>slot ' + s.index + (bits.length ? ' <span class="muted">' + bits.join('  ') + '</span>' : '') + '</summary><table>';
-            for (const k of lk) html += '<tr><td>' + k + '</td><td class="num">' + num(s.logic[k]) + hashTag(k, s.logic[k]) + '</td></tr>';
-            html += '</table></details>';
-          }
-          html += '</details>';
-        }
-        html += '</details>';
-      }
-      html += '</section>';
-    }
     if (st.errors && (st.errors.code || st.errors.compilation)) {
-      html = '<section><h2>Error</h2><p>' + (st.errors.code || '') + ' line ' + st.errors.line + '</p></section>' + html;
+      html += '<div class="banner"><strong>' + esc(L.error) + '</strong> ' + esc(st.errors.code || '') +
+        (st.errors.line ? ' · line ' + Number(st.errors.line) : '') + '</div>';
+    }
+    if (activeTab === 'overview') {
+      if (m.watch && m.watch.length) {
+        html += '<section class="card"><h2>' + esc(L.watch) + ' <span class="pill">' + m.watch.length + '</span></h2><table class="watch">';
+        let rows = 0;
+        for (const w of m.watch) {
+          if (!filtering([w.name, w.value, w.reg, w.type || ''])) continue;
+          const key = 'w:' + w.name;
+          const changed = prev[key] !== undefined && prev[key] !== w.value;
+          next[key] = w.value;
+          const poke = w.reg ? ' data-reg="' + esc(w.reg) + '"' : '';
+          html += '<tr class="watchrow' + (poke ? ' poke' : '') + (changed ? ' changed' : '') + '"' + poke +
+            (poke ? ' title="' + esc(POKE_HINT) + '"' : '') + '><td>' + esc(w.name) +
+            '</td><td class="num">' + num(w.value) + '</td><td class="muted">' + esc(w.reg) +
+            (w.type ? ' · ' + esc(w.type) : '') + '</td></tr>';
+          rows++;
+        }
+        if (!rows) html += '<tr><td colspan="3" class="empty">' + esc(L.noMatch) + '</td></tr>';
+        html += '</table></section>';
+      } else if (filter) {
+        html += '<p class="empty">' + esc(L.noWatch) + '</p>';
+      }
+      if (st.registers) {
+        const order = ['r0','r1','r2','r3','r4','r5','r6','r7','r8','r9','r10','r11','r12','r13','r14','r15','ra','sp'];
+        let cells = '';
+        for (const k of order) if (k in st.registers) {
+          if (!filtering([k, st.registers[k]])) continue;
+          next[k] = st.registers[k];
+          cells += cell(k, st.registers[k], k === 'sp' || k === 'ra');
+        }
+        if (cells) html += '<section class="card"><h2>' + esc(L.registers) + '</h2><div class="grid">' + cells + '</div></section>';
+      }
+      if (st.stack) {
+        const sp = st.stack.sp || 0;
+        const vals = st.stack.values || {};
+        const keys = Object.keys(vals).map(Number).sort((a, b) => a - b);
+        let cells = '';
+        for (const i of keys) {
+          const v = vals[String(i)];
+          if (!filtering(['[' + i + ']', v])) continue;
+          next['[' + i + ']'] = v;
+          cells += cell('[' + i + ']', v, i === sp);
+        }
+        if (cells) {
+          html += '<details class="card"' + (openMap['stack'] ? ' open' : '') + ' data-key="stack"><summary>' +
+            esc(L.stack) + ' <span class="pill">sp ' + sp + ' / ' + (st.stack.size || keys.length || '?') + '</span></summary>' +
+            '<div class="grid" style="margin-top:8px">' + cells + '</div></details>';
+        }
+      }
+    } else if (activeTab === 'devices') {
+      const list = st.devices || [];
+      const devs = filter ? list.filter((d) => devMatches(d, filter)) : list;
+      html += '<div class="toolbar"><span class="muted">' + devs.length + ' / ' + list.length + '</span><span class="grow"></span>' +
+        '<button data-action="devices">' + esc(L.findDevices) + '</button>' +
+        '<button data-action="queryIds">' + esc(L.lookupIds) + '</button></div>';
+      if (!list.length) html += '<div class="empty-state">' + esc(L.noDevices) + '</div>';
+      else if (!devs.length) html += '<p class="empty">' + esc(L.noMatch) + '</p>';
+      else for (const d of devs) html += deviceCard(d, false);
+    } else {
+      const list = (m.netDevices || []).slice().sort((a, b) => (devSortKey(a) < devSortKey(b) ? -1 : devSortKey(a) > devSortKey(b) ? 1 : 0));
+      const nds = filter ? list.filter((d) => devMatches(d, filter)) : list;
+      html += '<div class="toolbar"><span class="muted">' + nds.length + ' / ' + list.length + '</span><span class="grow"></span>' +
+        '<button data-action="devices">' + esc(L.findDevices) + '</button>' +
+        '<button data-action="queryIds">' + esc(L.lookupIds) + '</button></div>';
+      if (!list.length) html += '<div class="empty-state">' + esc(L.noNetwork) + '</div>';
+      else if (!nds.length) html += '<p class="empty">' + esc(L.noMatch) + '</p>';
+      else for (const d of nds) html += deviceCard(d, true);
     }
     prev = next;
     main.innerHTML = html;
@@ -3534,4 +3734,4 @@ function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-module.exports = { Bench };
+module.exports = { Bench, programDataForChip };
